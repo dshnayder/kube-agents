@@ -128,7 +128,7 @@ func TestAXModeKeepsKubeProxyAndDeletesLegacyGatewayAndShell(t *testing.T) {
 	if err := r.reconcilePVC(ctx, agent); err != nil {
 		t.Fatalf("reconcilePVC: %v", err)
 	}
-	if err := r.reconcileKubeProxy(ctx, agent, "", true); err != nil {
+	if _, err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileRead{}); err != nil {
 		t.Fatalf("reconcileKubeProxy: %v", err)
 	}
 	if err := r.reconcileShellSandbox(ctx, agent, "settings-hash"); err != nil {

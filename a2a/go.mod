@@ -7,8 +7,8 @@ toolchain go1.27.3
 require (
 	github.com/agent-substrate/env v0.0.11-0.20260912052224-4468a200b170
 	github.com/bwmarrin/discordgo v0.29.0
-	github.com/go-steer/core-agent/v3 v3.2.0
-	github.com/go-steer/core-models v0.15.5
+	github.com/go-steer/core-agent/v3 v3.3.0-dev.1
+	github.com/go-steer/core-models v0.16.1
 	github.com/google/ax v0.3.2-0.20261119043303-af62e9da5df3
 	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
@@ -27,7 +27,7 @@ require (
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
 	google.golang.org/adk/v2 v2.6.0
-	google.golang.org/genai v1.77.0
+	google.golang.org/genai v1.79.1
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 	k8s.io/api v0.37.2
@@ -67,7 +67,7 @@ require (
 	github.com/go-openapi/swag/stringutils v0.28.0 // indirect
 	github.com/go-openapi/swag/typeutils v0.28.0 // indirect
 	github.com/go-openapi/swag/yamlutils v0.28.0 // indirect
-	github.com/go-steer/core-models/adkv2 v0.15.3 // indirect
+	github.com/go-steer/core-models/adkv2 v0.16.1 // indirect
 	github.com/google/gnostic-models v0.7.0 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -26,9 +27,11 @@ import (
 type coreAgentDriver struct {
 	// Policy is the turn's tool policy, set by NewCoreAgentDriver from the
 	// worker's grant: the session allowlist on a session pod, the persona's on
-	// a profile worker (WithPolicy). MCP is the turn's MCP servers, set each
-	// turn by WithMCP from the persona's (adapter.run, turnDriver); the pod's
-	// driver carries none.
+	// a profile worker (WithPolicy). A session turn that may delegate adds the
+	// delegate tool's allow rules to its own copy (WithAllow,
+	// withDelegateGrant). MCP is the turn's MCP servers, set each turn by
+	// WithMCP from the persona's (adapter.run, turnDriver); the pod's driver
+	// carries none.
 	Policy coreagentwire.Policy
 	MCP    []coreagentwire.MCPServer
 	// Instructions are the session pod's system-prompt lines, sent in each
@@ -67,6 +70,30 @@ func (d coreAgentDriver) WithPolicy(p coreagentwire.Policy) Driver {
 // history it holds is shared, as every turn of the pod's needs it.
 func (d coreAgentDriver) WithMCP(servers []coreagentwire.MCPServer) Driver {
 	d.MCP = servers
+	return d
+}
+
+// WithAllow is the driver with patterns added to its policy's allow rules,
+// each once. The receiver's policy is not modified.
+func (d coreAgentDriver) WithAllow(patterns []string) Driver {
+	allow := slices.Clone(d.Policy.Allow)
+	for _, p := range patterns {
+		if !slices.Contains(allow, p) {
+			allow = append(allow, p)
+		}
+	}
+	d.Policy.Allow = allow
+	return d
+}
+
+// withTurnInstructions is d with lines added after its system-prompt lines,
+// for one turn (a core-agent driver), else d unchanged. The receiver's lines
+// are not modified.
+func withTurnInstructions(d Driver, lines []string) Driver {
+	if c, ok := d.(coreAgentDriver); ok && len(lines) > 0 {
+		c.Instructions = append(slices.Clone(c.Instructions), lines...)
+		return c
+	}
 	return d
 }
 
@@ -214,7 +241,21 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 	case coreagentwire.TypeToolCall:
 		return []Event{{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}}, nil
 	case coreagentwire.TypeToolResult:
-		return []Event{{Kind: EventToolResult, Tool: ln.Tool, Text: ln.Text, Failed: ln.Failed}}, nil
+		ev := Event{Kind: EventToolResult, Tool: ln.Tool, Text: ln.Text, Failed: ln.Failed}
+		if ln.Text != "" {
+			// The tool's function response for the answer's scrub, never
+			// published. As core-agent returns it, a JSON object, it goes in
+			// raw: CollectToolResult reads each string value (stdout, stderr)
+			// as a text of its own, so a Secret a command printed reads
+			// whole. Anything else goes in as one JSON string. Uncapped: the
+			// harness caps a tool's output, and the scrub caps what it reads.
+			if json.Valid([]byte(ln.Text)) {
+				ev.ToolResult = json.RawMessage(ln.Text)
+			} else {
+				ev.ToolResult, _ = json.Marshal(ln.Text)
+			}
+		}
+		return []Event{ev}, nil
 	case coreagentwire.TypeResult:
 		d.ended = true
 		if !ln.Failed && d.conv != nil && d.session != "" {

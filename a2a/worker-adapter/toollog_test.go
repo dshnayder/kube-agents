@@ -374,9 +374,9 @@ func TestTheDriverReadsThePersonasSkillToolAsASkillCall(t *testing.T) {
 
 // End to end: a profile worker's task leaves the two lines on the worker's
 // log, with the task's id and the persona's skill name, and with nothing of
-// the tool's input or result. The activity entry on the bus keeps the tool
-// and its input, and it carries the call's id beside them, as it does for
-// each driver that reads one.
+// the tool's input or result. The activity entry on the bus keeps the tool,
+// its scrubbed title and the call's id, and none of the tool's input, as it
+// does for each driver that reads a call id.
 func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
@@ -441,9 +441,9 @@ func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 	if err := json.Unmarshal(activity.Parts[0].Data, &entry); err != nil {
 		t.Fatal(err)
 	}
-	if keys := slices.Sorted(maps.Keys(entry)); !slices.Equal(keys, []string{"callId", "input", "tool"}) ||
-		string(entry["tool"]) != `"Skill"` || !strings.Contains(string(entry["input"]), "INPUT-MARKER") ||
+	if keys := slices.Sorted(maps.Keys(entry)); !slices.Equal(keys, []string{"callId", "title", "tool"}) ||
+		string(entry["tool"]) != `"Skill"` || strings.Contains(string(activity.Parts[0].Data), "INPUT-MARKER") ||
 		string(entry["callId"]) != `"toolu_e2e"` {
-		t.Errorf("the activity entry is %s, want the tool, its input and the call's id", activity.Parts[0].Data)
+		t.Errorf("the activity entry is %s, want the tool, its title and the call's id, and none of its input", activity.Parts[0].Data)
 	}
 }

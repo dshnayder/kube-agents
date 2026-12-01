@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
@@ -20,10 +23,49 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/askkind"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
+)
+
+// activityVerbMinBytes, activityVerbMaxBytes and activityWordMaxBytes bound
+// the program and subcommand words extracted into a Bash tool call's activity
+// title (bytes, matching the ASCII-only character checks in lowerVerb and
+// bareWord).
+const (
+	activityVerbMinBytes = 2
+	activityVerbMaxBytes = 20
+	activityWordMaxBytes = 32
+)
+
+// activityFileNameMaxBytes bounds the file name an activity title carries,
+// clip mark included; a longer one is cut on a rune boundary and ends in
+// activityFileNameClipMark. The title is one line in a chat card or console
+// step, and a name that long is a path the model made up, not one a reader
+// needs whole.
+const (
+	activityFileNameMaxBytes = 80
+	activityFileNameClipMark = "…"
+)
+
+var (
+	// activityCallID is the shape of a call id the activity entry carries. The
+	// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
+	// the model's, but it rides on a published artifact, so anything outside a
+	// short token alphabet is left off rather than scrubbed: the entry then has
+	// no callId, as from a harness that gives none.
+	activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+	// simpleAssignment is a leading NAME=value word with nothing a shell would
+	// treat specially in the value.
+	simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
+
+	// verbCLIs are the programs whose first argument is a verb worth a title
+	// (kubectl get, git status). Any other program's next word could be data, so
+	// its title is the program alone.
+	verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
 )
 
 // Config is the adapter's contract with its pod: everything here arrives as
@@ -130,9 +172,19 @@ type Config struct {
 	// Claude Code, the harness every argv below is built for.
 	Driver Driver
 	// PersonaMCP are the persona's MCP servers, for a harness that takes
-	// them in-process (core-agent): each turn's are built from these (and,
-	// once #6789 lands, the delegate server when the turn may delegate).
+	// them in-process (core-agent): each turn's are built from these, with
+	// DelegateMCP's server after them on a session turn that may delegate.
 	PersonaMCP []persona.MCPServer
+	// DelegateMCP is the delegate server for a harness that takes its MCP
+	// servers in the stdin envelope (core-agent): a turn that may delegate
+	// gets it with that turn's socket and delegateTargets part in its env
+	// (turnDelegateServer), its gate rule (withDelegateGrant) and
+	// DelegateInstructions, all three or none. Nil for any other harness and
+	// for a pod with the tool off.
+	DelegateMCP *persona.MCPServer
+	// DelegateInstructions are the system-prompt lines that tell the model of
+	// the delegate tool, added only on a turn that gets DelegateMCP.
+	DelegateInstructions []string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
 	// stub; the pod default is the native binary with the stream-json flags.
 	HarnessCommand []string
@@ -506,6 +558,13 @@ type adapter struct {
 	// and finalize sees it first, they all see it after.
 	abandonSeen   bool
 	abandonReason string
+
+	// seen is this task's set of secret values its tool results carried
+	// (answerscrub.Seen), fed from the driver's EventToolResult events (one
+	// per tool_result the harness reports) and redacted out of every
+	// model-written text the task publishes (scrub). The adapter is per
+	// task, so the set is too, and finalize clears and closes it.
+	seen answerscrub.Seen
 }
 
 // errAbandoned is finalize's answer for an abandoned task: no terminal went
@@ -966,10 +1025,22 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 
 	// A harness that takes its MCP servers in-process gets this turn's in its
 	// envelope, built from source here each turn so nothing an earlier turn
-	// added carries over. The delegate server joins later (#6789); nil now.
-	// The turn's driver stays local: a reused pod's next turn, or a wake,
-	// starts again from the pod's.
-	drv = turnDriver(drv, cfg.PersonaMCP, nil)
+	// added carries over: the persona's, then, on a turn that may delegate,
+	// the delegate server at this turn's socket with its targets, with its
+	// gate rule and the instruction that names the tool, all three together
+	// (a wake, or a pod with the tool off, gets none). The turn's driver
+	// stays local: a reused pod's next turn, or a wake, starts again from the
+	// pod's.
+	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, origin)
+	drv = turnDriver(drv, cfg.PersonaMCP, ds)
+	if ds != nil {
+		if drv, err = withDelegateGrant(drv, ds); err != nil {
+			state := lib.StateFailed
+			ferr := a.finalize(state, "reason: delegate-grant-failed - "+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
+	}
 
 	if delegate {
 		// The agents this turn's requester may delegate to, as the gateway
@@ -1318,9 +1389,12 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					switch ev.Kind {
 					case EventToolResult:
 						a.tools.ended(ev)
-						// A tool step's result is in: the call that wrote a
-						// record has exited. Only the record is read, never the
-						// result.
+						// A tool step's result is in. Its content, when the
+						// driver carries one, feeds the seen-values set for the
+						// answer's scrub and is never published. And the call
+						// that wrote a write-refusal record has exited, so the
+						// record is read.
+						a.seen.CollectToolResult(ev.ToolResult)
 						if !a.cfg.StopOnWriteRefusal || a.cfg.WriteRefusalFile == "" || sawResult || delegated || canceled || deadlineHit {
 							continue
 						}
@@ -1348,9 +1422,23 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							log.Warn("the init line's model is not a string; the usage parts carry no model", "task", a.taskID)
 						}
 					case EventThinking:
-						a.publishArtifactChunk(ctx, lib.ArtifactThinking, lib.Part{Kind: "text", Text: ev.Text}, false)
+						// Scrubbed as the answer is before it's published: the
+						// debug and audit views read it from TASKS.
+						if text := a.scrub(ev.Text); text != "" {
+							a.publishArtifactChunk(ctx, lib.ArtifactThinking, lib.Part{Kind: "text", Text: text}, false)
+						}
 					case EventProgress:
-						a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(ev.Text, a.askKind), false)
+						// The model's prose is scrubbed as the answer is (scrub).
+						// A piece that opens with unstructured reasoning isn't
+						// published at all: the harness's result is its last text
+						// block, and an answer withheld at the end must not
+						// already be on TASKS as progress.
+						if answerscrub.OpensWithUnstructuredReasoning(ev.Text) {
+							break
+						}
+						if text := a.scrub(ev.Text); text != "" {
+							a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
+						}
 					case EventActivity:
 						a.seam(seamActivity, ev.Tool)
 						a.tools.started(ev)
@@ -1678,12 +1766,22 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		return Result{State: state, Evicted: true}, err
 	case refused != nil:
 		return a.endRefused(refused)
+	case sawResult && resultErr == "" && !delegated && answerscrub.OpensWithUnstructuredReasoning(resultText):
+		// The model's reasoning, not an answer (#3206): withheld, as the
+		// bridge withholds it, with the harness session if one is known.
+		a.log.Warn("answer withheld: it opens with a thought line (unstructured model reasoning)",
+			"task", a.taskID, "harnessSession", a.harnessSession, "bytes", len(resultText),
+			"reason", answerscrub.UnstructuredReasoningToken)
+		state := lib.StateFailed
+		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
 		return a.completeWith(resultText)
 	case sawResult:
 		state := lib.StateFailed
+		// The token is the driver's: Claude's is a subtype word, but a driver may
+		// carry error detail here (PrepareTurn), so it is scrubbed like the rest.
 		return Result{State: state}, a.finalize(state,
-			fmt.Sprintf("reason: %s", resultErr), resultText)
+			fmt.Sprintf("reason: %s", a.scrub(resultErr)), resultText)
 	case deadlineHit:
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, "reason: deadline-exceeded", "")
@@ -1694,8 +1792,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		state := lib.StateFailed
 		reason := "reason: stream-ended-without-result" +
 			reapEvidence(waitErr, reapTook, proc.cmd.WaitDelay) +
-			scanEvidence(proc.scanErr()) +
-			proc.stderrEvidence()
+			a.scrub(scanEvidence(proc.scanErr())) + proc.stderrEvidence(a.scrub)
 		return Result{State: state}, a.finalize(state, reason, "")
 	}
 }
@@ -1712,8 +1809,9 @@ func (a *adapter) endRefused(r *writeRefusal) (Result, error) {
 }
 
 // completeWith publishes the deliverable and the completed terminal: the
-// harness's clean result, or a delegating turn's one-line result. A result
-// that cannot be published fails the task with the publish error.
+// harness's clean result, a delegating turn's one-line result, or a script
+// run's output. The deliverable is scrubbed (publishResult). A result that
+// cannot be published fails the task with the publish error.
 func (a *adapter) completeWith(resultText string) (Result, error) {
 	if err := a.publishResult(resultText); err != nil {
 		state := lib.StateFailed
@@ -1762,19 +1860,20 @@ func (a *adapter) publishUsage(ctx context.Context, t resultTelemetry) {
 // artifacts, the milestone stream the gateway's rolling line renders at zero
 // model cost. (The spec's explicit progress tool is the stage 3 shape;
 // mapping the narration is the playground stand-in, recorded in the
-// findings.) An input that does not marshal publishes nothing. A call id,
-// when the harness gives one, goes beside the input as callId, never in it,
-// so it joins the call to a refused-call log record without changing what
-// the input matches.
+// findings.) The entry is the bridge's shape: the tool and a short scrubbed
+// title, no arguments (activityTitle). A call id, when the harness gives one
+// in the shape activityCallID accepts, goes beside them as callId, so it
+// joins the call to a refused-call log record. An entry that does not
+// marshal publishes nothing.
 func (a *adapter) publishActivity(ctx context.Context, ev Event) {
 	if a.failClosed() {
 		return
 	}
 	fields := map[string]any{
 		"tool":  ev.Tool,
-		"input": ev.Input,
+		"title": a.scrub(activityTitleScrubbed(ev.Tool, ev.Input, a.scrub)),
 	}
-	if ev.CallID != "" {
+	if activityCallID.MatchString(ev.CallID) {
 		fields["callId"] = ev.CallID
 	}
 	entry, err := json.Marshal(fields)
@@ -1869,7 +1968,7 @@ func (a *adapter) publishArtifactParts(ctx context.Context, name string, parts [
 // "delegated" for a request the gateway never saw waits for a wake that
 // never comes.
 func (a *adapter) publishDelegate(ctx context.Context, req lib.DelegateRequest) error {
-	data, err := json.Marshal(req)
+	data, err := json.Marshal(a.scrubDelegate(req))
 	if err != nil {
 		return err
 	}
@@ -1878,9 +1977,39 @@ func (a *adapter) publishDelegate(ctx context.Context, req lib.DelegateRequest) 
 	return a.publishArtifactPart(ctx, lib.ArtifactDelegate, lib.Part{Kind: "data", Data: data}, false, true)
 }
 
-// publishResult publishes the deliverable as the result artifact, chunked.
-// Empty output still yields one empty chunk: completed must carry a result
-// artifact (assertion 18).
+// scrubDelegate is a delegation with its texts scrubbed as the answer is:
+// the child's request is the model's text, and its parameters' values are
+// too. The maps are copied, not changed in place.
+func (a *adapter) scrubDelegate(req lib.DelegateRequest) lib.DelegateRequest {
+	req.Text = a.scrub(req.Text)
+	req.Parameters = a.scrubParameters(req.Parameters)
+	if len(req.Tasks) > 0 {
+		tasks := make([]lib.DelegateTask, len(req.Tasks))
+		for i, t := range req.Tasks {
+			t.Text = a.scrub(t.Text)
+			t.Parameters = a.scrubParameters(t.Parameters)
+			tasks[i] = t
+		}
+		req.Tasks = tasks
+	}
+	return req
+}
+
+// scrubParameters is a copy of params with each value scrubbed.
+func (a *adapter) scrubParameters(params map[string]string) map[string]string {
+	if params == nil {
+		return nil
+	}
+	out := make(map[string]string, len(params))
+	for k, v := range params {
+		out[k] = a.scrub(v)
+	}
+	return out
+}
+
+// publishResult publishes the deliverable as the result artifact, scrubbed
+// (scrub) and then chunked. Empty output still yields one empty chunk:
+// completed must carry a result artifact (assertion 18).
 func (a *adapter) publishResult(text string) error {
 	if a.failClosed() {
 		return errPanicked
@@ -1888,7 +2017,7 @@ func (a *adapter) publishResult(text string) error {
 	a.seam(seamResult, a.taskID)
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
-	chunks := chunkString(text, resultChunkSize)
+	chunks := chunkString(a.scrub(text), resultChunkSize)
 	for i, chunk := range chunks {
 		if err := a.publishArtifactPart(ctx, lib.ArtifactResult, lib.Part{Kind: "text", Text: chunk},
 			i > 0, i == len(chunks)-1); err != nil {
@@ -1967,8 +2096,9 @@ func truncateRunes(s string, n int) string {
 // finalize publishes the one terminal event, exactly once per process, on a
 // fresh context (the caller's may already be dead - eviction). A reason
 // travels as the status message; evidence (partial output) rides along when
-// present. A task a panic ended (failClosed) gets the failed taskguard.Reason
-// terminal, whatever the caller asked for.
+// present, scrubbed (scrub). A task a panic ended (failClosed) gets the
+// failed taskguard.Reason terminal, whatever the caller asked for. The task's
+// seen-values set is cleared after.
 func (a *adapter) finalize(state lib.TaskState, reason, evidence string) error {
 	if a.abandoned() {
 		return errAbandoned
@@ -2016,7 +2146,11 @@ func (a *adapter) publishTerminal(state lib.TaskState, reason, evidence string) 
 		err = a.exec.PublishStatus(ctx, state, true)
 	} else {
 		text := reason
-		if evidence != "" {
+		if answerscrub.OpensWithUnstructuredReasoning(evidence) {
+			// The same rule as the result: withheld, not attached.
+			evidence = ""
+		}
+		if evidence = a.scrub(evidence); evidence != "" {
 			text += "\npartial output:\n" + truncate(evidence, failureEvidenceCap)
 		}
 		update := lib.StatusUpdate{
@@ -2051,7 +2185,39 @@ func (a *adapter) publishTerminal(state lib.TaskState, reason, evidence string) 
 	} else {
 		a.log.Info("terminal published", "task", a.taskID, "state", state, "reason", reason)
 	}
+	a.clearSeen()
 	return err
+}
+
+// scrub is what of a model-written text this task publishes: the task's seen
+// values exact-matched out, then the shape rules (answerscrub.Scrub), one
+// shared implementation for the bridge and session paths.
+func (a *adapter) scrub(text string) string {
+	if text == "" {
+		return ""
+	}
+	return answerscrub.Scrub(text, &a.seen)
+}
+
+// clearSeen empties and closes the task's seen-values set, and says at debug
+// how many values the set refused because a pool was full: a count only,
+// never a value.
+func (a *adapter) clearSeen() {
+	if n := a.seen.Clear(); n > 0 {
+		a.log.Debug(fmt.Sprintf("seen-set refused %d values", n), "task", a.taskID, "refused", n)
+	}
+}
+
+// unstructuredReasoningReason is the terminal message for an answer withheld
+// because it opens with unstructured reasoning: the bridge's token and
+// notice, and the harness session when one is known. The answer's text stays
+// out.
+func unstructuredReasoningReason(harnessSession string) string {
+	reason := fmt.Sprintf("reason: %s - %s", answerscrub.UnstructuredReasoningToken, answerscrub.UnstructuredReasoningNotice)
+	if harnessSession != "" {
+		reason += "; session: " + harnessSession
+	}
+	return reason
 }
 
 // sessionConsumer creates one of the adapter's three consumers, by name.
@@ -2639,4 +2805,145 @@ func chunkString(s string, size int) []string {
 		chunks = append(chunks, s)
 	}
 	return chunks
+}
+
+// activityTitle is a tool call's title for the activity artifact, with none
+// of its arguments: a shell command's program and subcommand, a single-file
+// tool's file name, otherwise the tool's name. Claude Code's tools and
+// core-agent's get the same rules under their own names (Bash and bash, Read
+// and read_file); a tool whose argument is a pattern or a list, such as
+// Glob, Grep, glob or grep, keeps its name alone. It goes through the
+// scrub's shape rules here, and the caller scrubs it again with the task's
+// seen values, so a seen value that looks like a bare word is redacted too.
+func activityTitle(tool string, input json.RawMessage) string {
+	return activityTitleScrubbed(tool, input, answerscrub.ScrubInline)
+}
+
+// activityTitleScrubbed is activityTitle with the file name scrubbed by
+// scrub before it is clipped: the adapter passes its own scrub, which also
+// redacts the values the task has seen, so a clip can't cut one of those in
+// two and leave its head for the title's later scrub to miss.
+func activityTitleScrubbed(tool string, input json.RawMessage, scrub func(string) string) string {
+	var args map[string]any
+	_ = json.Unmarshal(input, &args)
+	str := func(k string) string { v, _ := args[k].(string); return strings.TrimSpace(v) }
+	title := tool
+	file := func(path string) {
+		if path == "" {
+			return
+		}
+		if name := activityFileName(filepath.Base(path), scrub); name != "" {
+			title = tool + " " + name
+		}
+	}
+	switch tool {
+	case "Bash", "bash":
+		if bin, sub := leadingCommand(str("command")); bin != "" {
+			title = strings.TrimSpace(tool + " " + bin + " " + sub)
+		}
+	case "Read", "Write", "Edit", "NotebookEdit":
+		path := str("file_path")
+		if path == "" {
+			path = str("notebook_path")
+		}
+		file(path)
+	case "read_file", "write_file", "edit_file", "view_file_outline", "stat":
+		// core-agent's single-file tools, which name their file "path".
+		file(str("path"))
+	}
+	return answerscrub.ScrubInline(title)
+}
+
+// activityFileName is a file's base name as an activity title carries it:
+// scrubbed by scrub as it came, then every run of whitespace (line breaks
+// and tabs included) as one space, trimmed, and other non-printing characters
+// (escape sequences, bidirectional overrides, zero-width characters, U+FFFD)
+// dropped, scrubbed again, and clipped to activityFileNameMaxBytes on a rune
+// boundary. The first scrub sees the name with its whitespace, which some
+// shapes and a seen value may hold; the second sees a value a dropped
+// character split, joined back. Both come before the clip, so a cut can't
+// leave part of a secret, by its shape or one the task has seen, that a
+// later scrub no longer recognises. Empty when nothing printable is left.
+func activityFileName(base string, scrub func(string) string) string {
+	name := strings.Map(func(r rune) rune {
+		switch {
+		case r == utf8.RuneError:
+			return -1
+		case unicode.IsSpace(r):
+			return ' '
+		case !unicode.IsPrint(r):
+			return -1
+		}
+		return r
+	}, scrub(base))
+	name = scrub(strings.Join(strings.Fields(name), " "))
+	if len(name) <= activityFileNameMaxBytes {
+		return name
+	}
+	cut := activityFileNameMaxBytes - len(activityFileNameClipMark)
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut] + activityFileNameClipMark
+}
+
+// leadingCommand is a shell command's program (its base name) and, when the
+// next word isn't a flag, an assignment or a quoted or path-like value, its
+// subcommand. Nothing after those two words is kept.
+func leadingCommand(cmd string) (bin, sub string) {
+	fields := strings.Fields(cmd)
+	i := 0
+	for i < len(fields) && strings.Contains(fields[i], "=") && !strings.HasPrefix(fields[i], "-") {
+		// Leading VAR=value assignments are dropped, but only plain ones:
+		// a quote, an escape or a substitution means the word split may not
+		// be the shell's, so there's no program to name with confidence.
+		if !simpleAssignment.MatchString(fields[i]) {
+			return "", ""
+		}
+		i++
+	}
+	if i >= len(fields) {
+		return "", ""
+	}
+	bin = filepath.Base(fields[i])
+	if !bareWord(bin) {
+		// Not a command name (a quoted value split on its spaces, say):
+		// no program at all rather than a guess.
+		return "", ""
+	}
+	if verbCLIs[bin] && i+1 < len(fields) && lowerVerb(fields[i+1]) {
+		sub = fields[i+1]
+	}
+	return bin, sub
+}
+
+// lowerVerb reports whether w is a lowercase verb: a-z and '-', not starting
+// or ending with '-', between activityVerbMinBytes and activityVerbMaxBytes
+// long. A flag (such as -n or --all-namespaces) is rejected.
+func lowerVerb(w string) bool {
+	if len(w) < activityVerbMinBytes || len(w) > activityVerbMaxBytes || w[0] == '-' || w[len(w)-1] == '-' {
+		return false
+	}
+	for _, r := range w {
+		if !(r >= 'a' && r <= 'z' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// bareWord reports whether w looks like a command or subcommand name:
+// letters, digits, '-', '_' and '.', not starting with '-' or '.', at most
+// activityWordMaxBytes long. A flag, an assignment, a path, a URL or a quoted
+// value isn't.
+func bareWord(w string) bool {
+	if w == "" || len(w) > activityWordMaxBytes || w[0] == '-' || w[0] == '.' {
+		return false
+	}
+	for _, r := range w {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
 }
