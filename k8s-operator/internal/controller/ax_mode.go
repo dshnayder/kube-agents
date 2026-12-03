@@ -286,6 +286,13 @@ func buildAXGatewayBridgeContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 			envVars = append(envVars, corev1.EnvVar{Name: "GKE_LOCATION", Value: v})
 		}
 	}
+	if integration := agent.Spec.Integration; integration != nil {
+		if resolved, err := integration.ResolveGit(); err == nil {
+			if org := strings.TrimSpace(resolved.PrimaryNamespace(agentv1alpha1.GitProviderGitHub)); org != "" {
+				envVars = append(envVars, corev1.EnvVar{Name: "GITHUB_ORG", Value: org})
+			}
+		}
+	}
 	return corev1.Container{
 		Name:            a2aBridgeContainerName,
 		Image:           a2aBridgeImage(agentImage),

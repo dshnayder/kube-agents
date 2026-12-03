@@ -496,6 +496,9 @@ func (e *axExecutor) gkeEnvVars() []*axv1alpha1.EnvVar {
 	if v := strings.TrimSpace(e.cfg.GKELocation); v != "" {
 		vars = append(vars, &axv1alpha1.EnvVar{Name: "GKE_LOCATION", Value: v})
 	}
+	if v := strings.TrimSpace(e.cfg.GitHubOrg); v != "" {
+		vars = append(vars, &axv1alpha1.EnvVar{Name: "GITHUB_ORG", Value: v})
+	}
 	return vars
 }
 
@@ -508,6 +511,9 @@ func (e *axExecutor) applyGKEEnv(dst map[string]string) {
 	}
 	if v := strings.TrimSpace(e.cfg.GKELocation); v != "" {
 		dst["GKE_LOCATION"] = v
+	}
+	if v := strings.TrimSpace(e.cfg.GitHubOrg); v != "" {
+		dst["GITHUB_ORG"] = v
 	}
 }
 

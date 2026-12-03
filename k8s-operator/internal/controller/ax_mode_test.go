@@ -44,6 +44,13 @@ func TestAXModeHelpers(t *testing.T) {
 				ClusterName: "kage-management",
 				Location:    "us-central1",
 			},
+			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+				IntegrationSpec: agentv1alpha1.IntegrationSpec{
+					GitHub: &agentv1alpha1.GitHubSpec{
+						Org: "demo-org",
+					},
+				},
+			},
 		},
 	}
 
@@ -254,6 +261,13 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 				ClusterName: "kage-management",
 				Location:    "us-central1",
 			},
+			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+				IntegrationSpec: agentv1alpha1.IntegrationSpec{
+					GitHub: &agentv1alpha1.GitHubSpec{
+						Org: "demo-org",
+					},
+				},
+			},
 		},
 	}
 
@@ -304,6 +318,7 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 		"GKE_PROJECT_ID":            "demo-proj",
 		"GKE_CLUSTER_NAME":          "kage-management",
 		"GKE_LOCATION":              "us-central1",
+		"GITHUB_ORG":                "demo-org",
 	}
 	for k, want := range wantValues {
 		if got := envByName[k].Value; got != want {
@@ -384,6 +399,13 @@ func TestAXModeCredentialProxyOIDCAndNetworkPolicy(t *testing.T) {
 				ProjectID:   "demo-proj",
 				ClusterName: "kage-management",
 				Location:    "us-central1",
+			},
+			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+				IntegrationSpec: agentv1alpha1.IntegrationSpec{
+					GitHub: &agentv1alpha1.GitHubSpec{
+						Org: "demo-org",
+					},
+				},
 			},
 		},
 	}
@@ -510,6 +532,13 @@ func TestAXModeGatewayEgressPolicyAllowsAXAndATE(t *testing.T) {
 				ProjectID:   "demo-proj",
 				ClusterName: "kage-management",
 				Location:    "us-central1",
+			},
+			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+				IntegrationSpec: agentv1alpha1.IntegrationSpec{
+					GitHub: &agentv1alpha1.GitHubSpec{
+						Org: "demo-org",
+					},
+				},
 			},
 		},
 	}

@@ -40,7 +40,11 @@ FROM ${SANDBOX_IMAGE} AS agent
 USER root
 
 COPY --chmod=0644 agents/platform/scripts/credential_proxy_client.py /opt/credential-proxy/libexec/credential_proxy_client.py
-COPY --chmod=0644 agents/platform/scripts/credential_proxy_client.py /opt/defaults/scripts/credential_proxy_client.py
+COPY --chmod=0755 agents/platform/scripts/credential_proxy_client.py /opt/defaults/scripts/credential_proxy_client.py
+COPY --chmod=0755 agents/platform/scripts/credential_proxy_client.py /opt/vcs/libexec/platform/credential_proxy_client.py
+COPY --chmod=0755 agents/platform/scripts/vcs_client.py /opt/defaults/scripts/vcs_client.py
+COPY --chmod=0755 agents/platform/scripts/vcs_client.py /opt/vcs/libexec/platform/vcs_client.py
+COPY --chmod=0755 agents/platform/skills/version-control/scripts/vcs.py /opt/defaults/skills/version-control/scripts/vcs.py
 COPY --from=go-builder --chmod=0755 /out/core-agent-harness /usr/local/bin/core-agent-harness
 COPY --from=go-builder --chmod=0755 /out/ax-platform-persona /tmp/ax-platform-persona
 COPY --from=go-builder /out/persona /usr/share/kube-agents/persona/platform

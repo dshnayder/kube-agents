@@ -607,6 +607,7 @@ func newTestAXExec(t *testing.T, axAddr, routerAddr string, mtls *testMTLSBundle
 		GKEProjectID:       "demo-proj",
 		GKEClusterName:     "kage-management",
 		GKELocation:        "us-central1",
+		GitHubOrg:          "demo-org",
 		AtenetInsecure:     mtls == nil,
 	}
 	if mtls != nil {
@@ -745,6 +746,7 @@ func TestAX_LazyCreateSingleContainerTaskAndGateway(t *testing.T) {
 		"GKE_PROJECT_ID":              "demo-proj",
 		"GKE_CLUSTER_NAME":            "kage-management",
 		"GKE_LOCATION":                "us-central1",
+		"GITHUB_ORG":                  "demo-org",
 	}
 	for k, want := range wantTaskEnv {
 		if got := envMap[k]; got != want {

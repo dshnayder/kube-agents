@@ -310,6 +310,7 @@ func configFromEnv(log *slog.Logger) (hermesbridge.Config, error) {
 		GKEProjectID:          os.Getenv("GKE_PROJECT_ID"),
 		GKEClusterName:        os.Getenv("GKE_CLUSTER_NAME"),
 		GKELocation:           os.Getenv("GKE_LOCATION"),
+		GitHubOrg:             os.Getenv("GITHUB_ORG"),
 		AtenetRouterAddr:      envOr("ATENET_ROUTER_ADDR", hermesbridge.DefaultAtenetRouterAddr),
 		AtenetCertFile:        envOr("ATENET_CERT_FILE", hermesbridge.DefaultAtenetCertFile),
 		AtenetCAFile:          envOr("ATENET_CA_FILE", hermesbridge.DefaultAtenetCAFile),

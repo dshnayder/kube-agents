@@ -468,6 +468,7 @@ func TestConfigFromEnvParsesAXExecutorWithoutAPIServerKey(t *testing.T) {
 	t.Setenv("GKE_PROJECT_ID", "demo-proj")
 	t.Setenv("GKE_CLUSTER_NAME", "kage-management")
 	t.Setenv("GKE_LOCATION", "us-central1")
+	t.Setenv("GITHUB_ORG", "demo-org")
 
 	var logs bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&logs, nil))
@@ -499,7 +500,8 @@ func TestConfigFromEnvParsesAXExecutorWithoutAPIServerKey(t *testing.T) {
 		!cfg.AtenetInsecure ||
 		cfg.GKEProjectID != "demo-proj" ||
 		cfg.GKEClusterName != "kage-management" ||
-		cfg.GKELocation != "us-central1" {
+		cfg.GKELocation != "us-central1" ||
+		cfg.GitHubOrg != "demo-org" {
 		t.Errorf("unexpected AX config parsed from env: %+v", cfg)
 	}
 	if strings.Contains(logs.String(), "no API server key") {

@@ -285,6 +285,7 @@ type Config struct {
 	GKEProjectID       string
 	GKEClusterName     string
 	GKELocation        string
+	GitHubOrg          string
 	// AtenetRouterAddr, AtenetCertFile, AtenetCAFile, AtenetServerName and
 	// AtenetInsecure configure ExecutorAX process execution over atenet-router.
 	AtenetRouterAddr string
