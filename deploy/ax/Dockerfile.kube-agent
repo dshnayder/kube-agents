@@ -12,18 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Multi-target Dockerfile building pure kube-agents images for stock AX 1-to-1 paired Tasks
-# (zero ax-task-runner binary baked in; stock ax-server mounts ax-runner-volume):
-#   1. --target agent   (<name> Task: runtime + GKE skills + /usr/local/bin/ax-sandbox-ssh-proxy on 127.0.0.1:2222, zero cluster/cloud CLIs)
-#   2. --target sandbox (<name>-sandbox Task: unprivileged USER agent uid 1000, dynamic kubectl wrapper + gcloud shim, /ax/token placeholder)
+# Single-container AX image running core-agent-harness and sandboxed CLIs
+# (zero Hermes, zero ax-sandbox-ssh-proxy, zero ax-task-runner baked in).
 #
 # Build from the repository root:
 #   docker build -f deploy/ax/Dockerfile.kube-agent --target agent -t <registry>/ax-kube-agent:<tag> .
-#   docker build -f deploy/ax/Dockerfile.kube-agent --target sandbox -t <registry>/ax-kube-sandbox:<tag> .
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27-alpine
 ARG SANDBOX_IMAGE=us-central1-docker.pkg.dev/agentic-harness-demo/demo/agent-sandbox:kube-proxy-1793830865
-ARG AGENT_BASE_IMAGE=us-central1-docker.pkg.dev/agentic-harness-demo/demo/platform-agent:pr3639-17184537
 
 FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS go-builder
 ENV GOTOOLCHAIN=local
@@ -31,25 +27,31 @@ WORKDIR /src
 COPY a2a/go.mod a2a/go.sum ./
 RUN go mod download
 COPY a2a/ ./
-RUN CGO_ENABLED=0 go build -trimpath -o /out/ax-sandbox-ssh-proxy ./cmd/ax-sandbox-ssh-proxy
-
-FROM ${SANDBOX_IMAGE} AS ssh-keygen-stage
-USER root
-RUN mkdir -p /ssh && \
-    ssh-keygen -q -t ed25519 -N "" -C "ax-loopback-client" -f /ssh/id_ed25519
+RUN CGO_ENABLED=0 go build -trimpath -o /out/core-agent-harness ./cmd/core-agent-harness && \
+    CGO_ENABLED=0 go build -trimpath -o /out/ax-platform-persona ./cmd/ax-platform-persona
+COPY agents/platform/SOUL.md /platform/SOUL.md
+COPY agents/platform/skills /platform/skills
+RUN /out/ax-platform-persona -soul /platform/SOUL.md -skills /platform/skills -out /out/persona
 
 # -----------------------------------------------------------------------------
-# Target 1: sandbox (<name>-sandbox single-container AX Task)
+# Target: agent (single-container AX Task with core-agent-harness + CLIs)
 # -----------------------------------------------------------------------------
-FROM ${SANDBOX_IMAGE} AS sandbox
+FROM ${SANDBOX_IMAGE} AS agent
 USER root
 
 COPY --chmod=0644 agents/platform/scripts/credential_proxy_client.py /opt/credential-proxy/libexec/credential_proxy_client.py
 COPY --chmod=0644 agents/platform/scripts/credential_proxy_client.py /opt/defaults/scripts/credential_proxy_client.py
+COPY --from=go-builder --chmod=0755 /out/core-agent-harness /usr/local/bin/core-agent-harness
+COPY --from=go-builder --chmod=0755 /out/ax-platform-persona /tmp/ax-platform-persona
+COPY --from=go-builder /out/persona /usr/share/kube-agents/persona/platform
 
-RUN python3 -m compileall -f -q --invalidation-mode unchecked-hash /opt/credential-proxy/libexec/credential_proxy_client.py && \
+RUN chown -R 0:0 /usr/share/kube-agents/persona/platform && \
+    chmod -R a-w /usr/share/kube-agents/persona/platform && \
+    /tmp/ax-platform-persona -verify /usr/share/kube-agents/persona/platform -harness-uid 1000 && \
+    rm -f /tmp/ax-platform-persona && \
+    python3 -m compileall -f -q --invalidation-mode unchecked-hash /opt/credential-proxy/libexec/credential_proxy_client.py && \
     rm -f /opt/credential-proxy/bin/gcloud /usr/local/bin/kubectl && \
-    install -d -m 0755 -o agent -g agent /home/agent /home/agent/.hermes /opt/data /opt/data/scratch && \
+    install -d -m 0755 -o agent -g agent /home/agent /opt/data /opt/data/scratch && \
     cp -a /opt/defaults/* /opt/data/ && \
     chown -R root:root /opt/data/skills /opt/data/governance /opt/data/scripts && \
     install -d -m 0755 -o root -g root /opt/data/profiles /opt/data/profiles/platform && \
@@ -250,115 +252,16 @@ EOF3
 USER agent
 WORKDIR /workspace
 ENV HOME=/home/agent \
-    HERMES_HOME=/opt/data \
     PLATFORM_AGENT_HOME=/opt/data \
     KUBECONFIG=/home/agent/.kube/config \
+    GOOGLE_GEMINI_BASE_URL=http://inference-gateway.kubeagents-system.svc.cluster.local \
     KUBE_PROXY_URL=https://platform-agent-kube-proxy.kubeagents-system.svc:8443 \
     KUBE_PROXY_CA_FILE=/run/ate/egress-trust-bundle/trust-bundle.pem \
-    SSL_CERT_FILE=/run/ate/egress-trust-bundle/trust-bundle.pem \
-    CREDENTIAL_PROXY_URL=https://platform-agent-credential-proxy.kubeagents-system.svc:8767 \
+    CREDENTIAL_PROXY_URL=https://platform-agent-credential-proxy.kubeagents-system.svc.cluster.local:8767 \
+    CREDENTIAL_PROXY_CA_FILE=/run/ate/egress-trust-bundle/trust-bundle.pem \
     CREDENTIAL_PROXY_TOKEN_FILE=/ax/token \
+    SSL_CERT_FILE=/run/ate/egress-trust-bundle/trust-bundle.pem \
     PATH="/opt/vcs/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-# -----------------------------------------------------------------------------
-# Target 2: agent (<name> single-container AX Task)
-# -----------------------------------------------------------------------------
-FROM ${AGENT_BASE_IMAGE} AS agent
-USER root
-
-# Remove all cluster/cloud CLIs from the agent image; tool commands execute over
-# 127.0.0.1:2222 (ax-sandbox-ssh-proxy -> OIDC sandbox broker -> <name>-sandbox).
-RUN rm -f /usr/local/bin/kubectl /usr/local/bin/yq /usr/local/bin/helm /usr/local/bin/leeway \
-          /opt/credential-proxy/bin/gcloud /opt/credential-proxy/bin/kubectl \
-          /usr/bin/kubectl /usr/bin/gcloud && \
-    rm -rf /root/.hermes && \
-    mkdir -p /etc/sandbox-ssh /root/.ssh \
-             /root/.hermes-platform/skills /root/.hermes-platform/logs /root/.hermes-platform/sessions \
-             /root/.hermes-cluster/skills /root/.hermes-cluster/logs /root/.hermes-cluster/sessions \
-             /workspace && \
-    chmod 0700 /root/.ssh && \
-    chmod 0777 /workspace
-
-COPY --from=go-builder --chmod=0755 /out/ax-sandbox-ssh-proxy /usr/local/bin/ax-sandbox-ssh-proxy
-COPY --from=ssh-keygen-stage --chmod=0600 /ssh/id_ed25519 /etc/sandbox-ssh/id_ed25519
-
-RUN cat <<'EOF' > /root/.ssh/config && \
-    chmod 0600 /root/.ssh/config && \
-    cp -r /opt/platform-template/SOUL.md /opt/platform-template/AGENTS.md /opt/platform-template/CAPABILITIES.md /root/.hermes-platform/ && \
-    if [ -d /opt/platform-template/governance ]; then cp -r /opt/platform-template/governance /root/.hermes-platform/; fi && \
-    cp -r /opt/platform-template/skills/* /root/.hermes-platform/skills/ && \
-    if [ -d /opt/a2a-template/skills ]; then cp -r /opt/a2a-template/skills/* /root/.hermes-platform/skills/; fi && \
-    if [ -d /opt/defaults/scripts ]; then ln -sfn /opt/defaults/scripts /root/.hermes-platform/scripts; fi && \
-    cp -r /opt/cluster-template/SOUL.md /opt/cluster-template/AGENTS.md /opt/cluster-template/CAPABILITIES.md /opt/cluster-template/persona /root/.hermes-cluster/ && \
-    cp -r /opt/cluster-template/skills/* /root/.hermes-cluster/skills/ && \
-    cat <<'EOF2' > /root/.hermes-platform/config.yaml && \
-    cp /root/.hermes-platform/config.yaml /root/.hermes-cluster/config.yaml && \
-    ln -s /root/.hermes-platform /root/.hermes
-Host 127.0.0.1
-  StrictHostKeyChecking no
-  UserKnownHostsFile /dev/null
-  LogLevel ERROR
-EOF
-model:
-  provider: custom
-  model: model-default
-  default: model-default
-  base_url: http://inference-gateway.kubeagents-system.svc.cluster.local/v1
-  api_key: dummy
-  api_mode: chat_completions
-
-providers:
-  custom:
-    stale_timeout_seconds: 120
-    request_timeout_seconds: 300
-
-terminal:
-  backend: ssh
-  ssh_host: 127.0.0.1
-  ssh_port: 2222
-  ssh_user: agent
-  ssh_key: /etc/sandbox-ssh/id_ed25519
-  workspace_root: /workspace
-
-platform_toolsets:
-  cli:
-    - hermes-cli
-  api_server:
-    - hermes-api-server
-
-memory:
-  memory_enabled: false
-  user_profile_enabled: false
-
-agent:
-  environment_probe: false
-  disabled_toolsets:
-    - browser
-    - computer_use
-    - image_gen
-    - tts
-    - vision
-
-context_file_max_chars: 100000
-
-auxiliary:
-  title_generation:
-    enabled: false
-EOF2
-
-WORKDIR /workspace
-ENV HOME=/root \
-    HERMES_HOME=/root/.hermes-platform \
-    HERMES_DOCKER_EXEC_AS_ROOT=1 \
-    TERMINAL_ENV=ssh \
-    TERMINAL_SSH_HOST=127.0.0.1 \
-    TERMINAL_SSH_PORT=2222 \
-    TERMINAL_SSH_USER=agent \
-    TERMINAL_SSH_KEY=/etc/sandbox-ssh/id_ed25519 \
-    SSL_CERT_FILE=/run/ate/egress-trust-bundle/trust-bundle.pem \
-    SANDBOX_BROKER_URL=https://platform-agent-a2a-sandbox-broker.kubeagents-system.svc:8098/v1/sandbox/exec \
-    OPENAI_BASE_URL=http://inference-gateway.kubeagents-system.svc.cluster.local/v1 \
-    OPENAI_API_KEY=dummy \
-    PATH="/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-
-CMD ["/usr/local/bin/ax-sandbox-ssh-proxy"]
+# Backward-compatible target alias for scripts still referencing --target sandbox.
+FROM agent AS sandbox

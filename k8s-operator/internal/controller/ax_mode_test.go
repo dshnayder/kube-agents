@@ -114,6 +114,8 @@ func TestAXModeKeepsKubeProxyAndDeletesLegacyGatewayAndShell(t *testing.T) {
 		&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: agent.Name, Namespace: agent.Namespace}},
 		&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: agent.Name + "-gateway-pdb", Namespace: agent.Namespace}},
 		&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: agent.Name + "-gateway-netpol", Namespace: agent.Namespace}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: a2aSandboxBrokerName(agent), Namespace: agent.Namespace}},
+		&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aSandboxBrokerName(agent), Namespace: agent.Namespace}},
 	}
 
 	scheme := setupScheme()
@@ -149,8 +151,8 @@ func TestAXModeKeepsKubeProxyAndDeletesLegacyGatewayAndShell(t *testing.T) {
 	if err := r.reconcileAgentEgressPolicy(ctx, agent, nil, ""); err != nil {
 		t.Fatalf("reconcileAgentEgressPolicy: %v", err)
 	}
-	if err := r.reconcileAXSandboxBroker(ctx, agent); err != nil {
-		t.Fatalf("reconcileAXSandboxBroker: %v", err)
+	if err := r.deleteStaleAXSandboxBroker(ctx, agent); err != nil {
+		t.Fatalf("deleteStaleAXSandboxBroker: %v", err)
 	}
 
 	for _, deleted := range legacy {
@@ -230,40 +232,6 @@ func TestAXModeKeepsKubeProxyAndDeletesLegacyGatewayAndShell(t *testing.T) {
 		t.Errorf("expected kube-proxy NetworkPolicy port 8443 ingress to admit ate-system/atenet-egress, got %+v", kpNP.Spec.Ingress[0].From)
 	}
 
-	// Verify <agent>-a2a-sandbox-broker Service (:8098) + NetworkPolicy are reconciled in AX mode!
-	brokerSvc := &corev1.Service{}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aSandboxBrokerName(agent)}, brokerSvc); err != nil {
-		t.Fatalf("expected sandbox broker Service, got err=%v", err)
-	}
-	if brokerSvc.Spec.Selector["app"] != a2aGatewayName(agent) || len(brokerSvc.Spec.Ports) != 1 || brokerSvc.Spec.Ports[0].Port != 8098 {
-		t.Errorf("sandbox broker Service = %+v", brokerSvc.Spec)
-	}
-	brokerNP := &networkingv1.NetworkPolicy{}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aSandboxBrokerName(agent)}, brokerNP); err != nil {
-		t.Fatalf("expected sandbox broker NetworkPolicy, got err=%v", err)
-	}
-	if brokerNP.Spec.PodSelector.MatchLabels["app"] != a2aGatewayName(agent) ||
-		len(brokerNP.Spec.Ingress) != 1 ||
-		len(brokerNP.Spec.Ingress[0].From) != 1 ||
-		brokerNP.Spec.Ingress[0].From[0].NamespaceSelector.MatchLabels[labelMetadataName] != "ate-system" ||
-		brokerNP.Spec.Ingress[0].From[0].PodSelector.MatchLabels["app"] != "atenet-egress" ||
-		brokerNP.Spec.Ingress[0].Ports[0].Port.IntVal != 8098 {
-		t.Errorf("sandbox broker NetworkPolicy = %+v", brokerNP.Spec)
-	}
-
-	// Turning AX_ENABLED off removes <agent>-a2a-sandbox-broker Service and NetworkPolicy.
-	t.Setenv("AX_ENABLED", "false")
-	if err := r.reconcileAXSandboxBroker(ctx, agent); err != nil {
-		t.Fatalf("reconcileAXSandboxBroker(off): %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aSandboxBrokerName(agent)}, &corev1.Service{}); !errors.IsNotFound(err) {
-		t.Errorf("expected sandbox broker Service removed when AX_ENABLED=false, got %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aSandboxBrokerName(agent)}, &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
-		t.Errorf("expected sandbox broker NetworkPolicy removed when AX_ENABLED=false, got %v", err)
-	}
-
-	t.Setenv("AX_ENABLED", "true")
 	// reconcileAgentEgressPolicy must be a no-op and not create <agent>-sandbox-metadata-deny.
 	egressNP := &networkingv1.NetworkPolicy{}
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: agent.Name + "-sandbox-metadata-deny"}, egressNP); !errors.IsNotFound(err) {
@@ -278,7 +246,6 @@ func TestAXModeKeepsKubeProxyAndDeletesLegacyGatewayAndShell(t *testing.T) {
 func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 	t.Setenv("AX_ENABLED", "true")
 	t.Setenv("AX_AGENT_IMAGE", "us-central1-docker.pkg.dev/demo/ate-images/ax-kube-agent@sha256:1111")
-	t.Setenv("AX_SANDBOX_IMAGE", "us-central1-docker.pkg.dev/demo/ate-images/ax-kube-sandbox@sha256:2222")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system"},
 		Spec: agentv1alpha1.PlatformAgentSpec{
@@ -304,8 +271,8 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 	if bridge.WorkingDir != "/" {
 		t.Errorf("bridge.WorkingDir = %q, want /", bridge.WorkingDir)
 	}
-	if len(bridge.Ports) != 1 || bridge.Ports[0].ContainerPort != 8098 {
-		t.Errorf("bridge.Ports = %+v, want port 8098", bridge.Ports)
+	if len(bridge.Ports) != 0 {
+		t.Errorf("bridge.Ports = %+v, want empty", bridge.Ports)
 	}
 
 	envByName := map[string]corev1.EnvVar{}
@@ -318,21 +285,16 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 		"BRIDGE_CONCURRENCY":        "2",
 		"BRIDGE_DURABLE_PRECREATED": "true",
 		"BRIDGE_EXECUTOR":           "ax",
+		"BRIDGE_API_MODEL":          "model-default",
 		"AX_SERVER_ADDR":            "ax-server.ax-system.svc.cluster.local:8080",
 		"ATENET_ROUTER_ADDR":        "atenet-router.ate-system.svc.cluster.local:443",
 		"AX_ATESPACE":               "default",
 		"AX_DEFAULT_TASK":           "platform-agent",
 		"PLATFORM_AGENT_NAME":       "platform-agent",
 		"AX_AGENT_GATEWAY_NAME":     "kube-agents-agent-gw",
-		"AX_SANDBOX_GATEWAY_NAME":   "kube-agents-sandbox-gw",
 		"AX_AGENT_IMAGE":            "us-central1-docker.pkg.dev/demo/ate-images/ax-kube-agent@sha256:1111",
-		"AX_SANDBOX_IMAGE":          "us-central1-docker.pkg.dev/demo/ate-images/ax-kube-sandbox@sha256:2222",
-		"AX_TASK_CPU":                      "500m",
-		"AX_TASK_MEMORY":                   "1Gi",
-		"AX_SANDBOX_BROKER_LISTEN":        ":8098",
-		"AX_SANDBOX_BROKER_TLS_CERT_FILE": "/run/servicedns-cert/credential-bundle.pem",
-		"AX_SANDBOX_BROKER_TLS_KEY_FILE":  "/run/servicedns-cert/credential-bundle.pem",
-		"AX_SANDBOX_BROKER_URL":           "https://platform-agent-a2a-sandbox-broker.kubeagents-system.svc:8098/v1/sandbox/exec",
+		"AX_TASK_CPU":               "500m",
+		"AX_TASK_MEMORY":            "1Gi",
 		"AX_OIDC_ISSUER_URL":        "https://idp.ate-system.svc",
 		"AX_OIDC_CA_FILE":           "/run/servicedns-ca/trust-bundle.pem",
 		"ATENET_CERT_FILE":          "/run/podidentity.podcert.ate.dev/credential-bundle.pem",
@@ -348,7 +310,16 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 			t.Errorf("bridge env %s = %q, want %q", k, got, want)
 		}
 	}
-	for _, removed := range []string{"BRIDGE_API_URL", "API_SERVER_KEY"} {
+	for _, removed := range []string{
+		"BRIDGE_API_URL",
+		"API_SERVER_KEY",
+		"AX_SANDBOX_IMAGE",
+		"AX_SANDBOX_GATEWAY_NAME",
+		"AX_SANDBOX_BROKER_LISTEN",
+		"AX_SANDBOX_BROKER_TLS_CERT_FILE",
+		"AX_SANDBOX_BROKER_TLS_KEY_FILE",
+		"AX_SANDBOX_BROKER_URL",
+	} {
 		if _, present := envByName[removed]; present {
 			t.Errorf("bridge env %s must not be set in AX mode", removed)
 		}
@@ -367,7 +338,6 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 	wantMounts := []corev1.VolumeMount{
 		a2aNATSCABundleMount(),
 		{Name: "servicedns-ca", MountPath: "/run/servicedns-ca", ReadOnly: true},
-		{Name: "servicedns-cert", MountPath: "/run/servicedns-cert", ReadOnly: true},
 		{Name: "podidentity", MountPath: "/run/podidentity.podcert.ate.dev", ReadOnly: true},
 	}
 	if !reflect.DeepEqual(bridge.VolumeMounts, wantMounts) {
@@ -572,5 +542,27 @@ func TestAXModeGatewayEgressPolicyAllowsAXAndATE(t *testing.T) {
 	}
 	if !hasNS(onNP, "ate-system", "app", "ate-idp-server") {
 		t.Errorf("AX gateway egress policy missing ate-system/ate-idp-server peer")
+	}
+}
+
+func TestAXModeBridgeIdentityAddsAXHistoryGrant(t *testing.T) {
+	const wantGrant = "$JS.API.DIRECT.GET.KV_runtime-state.$KV.runtime-state.ax-history.>"
+	hasGrant := func(list []string) bool {
+		for _, item := range list {
+			if item == wantGrant {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Setenv("AX_ENABLED", "")
+	if hasGrant(bridgeIdentity().publish) {
+		t.Fatalf("non-AX bridgeIdentity must not include %q", wantGrant)
+	}
+
+	t.Setenv("AX_ENABLED", "true")
+	if !hasGrant(bridgeIdentity().publish) {
+		t.Fatalf("AX bridgeIdentity missing %q", wantGrant)
 	}
 }

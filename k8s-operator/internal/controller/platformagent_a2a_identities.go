@@ -1187,6 +1187,9 @@ func bridgeIdentity() a2aIdentity {
 	// it forged would show on the Home tab to the members the gateway admits,
 	// and an outcome it forged on a tapped row; it cannot ask for a tap.
 	publish = append(publish, a2aBoardReplySubjects)
+	if axModeEnabled() {
+		publish = append(publish, "$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-history.>")
+	}
 
 	return a2aIdentity{
 		user:     a2aBridgeUser,

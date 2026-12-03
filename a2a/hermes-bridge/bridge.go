@@ -260,30 +260,23 @@ type Config struct {
 	// configuration in which this bridge runs work a verifier refused.
 	CapabilityOptional bool
 	// AXServerAddr, AXAtespace, AXDefaultTask, AXAgentGatewayName,
-	// AXSandboxGatewayName, AXAgentImage, AXSandboxImage, AXTaskCPU and
-	// AXTaskMemory configure ExecutorAX against stock ax-server.
-	AXServerAddr          string
-	AXAtespace            string
-	AXDefaultTask         string
-	AXGatewayName         string
-	AXAgentGatewayName    string
-	AXSandboxGatewayName  string
-	AXAgentImage          string
-	AXSandboxImage        string
-	AXTaskCPU             string
-	AXTaskMemory          string
-	AXSandboxBrokerListen      string
-	AXSandboxBrokerTLSCertFile string
-	AXSandboxBrokerTLSKeyFile  string
-	AXSandboxBrokerURL         string
-	AXOIDCIssuerURL       string
-	AXOIDCCAFile          string
-	AXOIDCHTTPClient      *http.Client
-	PlatformAgentName     string
-	PodNamespace          string
-	GKEProjectID          string
-	GKEClusterName        string
-	GKELocation           string
+	// AXAgentImage, AXTaskCPU and AXTaskMemory configure ExecutorAX against
+	// stock ax-server.
+	AXServerAddr       string
+	AXAtespace         string
+	AXDefaultTask      string
+	AXGatewayName      string
+	AXAgentGatewayName string
+	AXAgentImage       string
+	AXTaskCPU          string
+	AXTaskMemory       string
+	AXOIDCIssuerURL    string
+	AXOIDCCAFile       string
+	PlatformAgentName  string
+	PodNamespace       string
+	GKEProjectID       string
+	GKEClusterName     string
+	GKELocation        string
 	// AtenetRouterAddr, AtenetCertFile, AtenetCAFile, AtenetServerName and
 	// AtenetInsecure configure ExecutorAX process execution over atenet-router.
 	AtenetRouterAddr string
@@ -342,9 +335,6 @@ func (c *Config) defaults() {
 	if c.AXGatewayName == "" {
 		c.AXGatewayName = c.AXAgentGatewayName
 	}
-	if c.AXSandboxGatewayName == "" {
-		c.AXSandboxGatewayName = DefaultAXSandboxGatewayName
-	}
 	if c.AXTaskCPU == "" {
 		c.AXTaskCPU = DefaultAXTaskCPU
 	}
@@ -374,9 +364,6 @@ func (c *Config) defaults() {
 	}
 	if c.PodNamespace == "" {
 		c.PodNamespace = DefaultAXNamespace
-	}
-	if c.AXSandboxBrokerURL == "" {
-		c.AXSandboxBrokerURL = fmt.Sprintf("http://%s-a2a-sandbox-broker.%s.svc.cluster.local:8098%s", c.PlatformAgentName, c.PodNamespace, SandboxBrokerExecPath)
 	}
 	if c.Concurrency <= 0 {
 		c.Concurrency = 2
@@ -630,11 +617,6 @@ type Bridge struct {
 	activitySrv  *http.Server
 	activityDone chan struct{} // closed by closeActivity, so serveActivity's shutdown waiter stops too
 	activityOnce sync.Once
-	// The 1-to-1 OIDC sandbox broker (sandbox_broker.go); nil when Config.AXSandboxBrokerListen is "".
-	sandboxBrokerLn   net.Listener
-	sandboxBrokerSrv  *http.Server
-	sandboxBrokerDone chan struct{}
-	sandboxBrokerOnce sync.Once
 	// tasksGet is the task lookup lookupTask retries, in the shape of
 	// lib.Client.TasksGetOpened; nil means the client's. Tests set it to
 	// drive the retry without a bus fault.
@@ -696,11 +678,10 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 		}
 		return nil, err
 	}
-	if err := b.listenActivity(); err != nil {
-		b.close()
-		return nil, err
+	if b.axExec != nil {
+		b.axExec.setHistoryKV(b.kv)
 	}
-	if err := b.listenSandboxBroker(); err != nil {
+	if err := b.listenActivity(); err != nil {
 		b.close()
 		return nil, err
 	}
@@ -708,7 +689,6 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 }
 
 func (b *Bridge) close() {
-	b.closeSandboxBroker()
 	if b.c != nil {
 		b.c.Close()
 	}
@@ -860,7 +840,6 @@ func (b *Bridge) Run(ctx context.Context) error {
 		return fmt.Errorf("startup sweep: %w", err)
 	}
 	b.serveActivity(ctx)
-	b.serveSandboxBroker(ctx)
 	for i := 0; i < b.cfg.Concurrency; i++ {
 		b.wg.Add(1)
 		go b.worker(ctx)

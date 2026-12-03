@@ -405,27 +405,33 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	// turn waits on starts after the store. A store that stays down while
 	// the API server answers costs one retry window, once (Bridge.storeDown);
 	// a restarting container gets the full retry again.
-	recordCtx, cancelRecord := context.WithTimeout(taskCtx, b.cfg.APIConnectRetry+routeTimeout)
-	originDone := make(chan struct{})
-	go func() {
-		defer close(originDone)
-		b.recordOrigin(recordCtx, sessionID, run.origin)
-	}()
-	// Recorded before the first turn, so a card any turn files finds it;
-	// every turn of the task is the same session and conversation. Best
-	// effort: the task runs either way, and a failure is said in the answer.
+	// AX mode has no pod-local session-kv store. Skip origin and route writes
+	// so routeLost stays false and the answer carries no route-lost note.
 	routeLost := false
-	routeErr := b.recordRoute(recordCtx, sessionID, run.origin)
-	<-originDone
-	cancelRecord()
-	if routeErr != nil && !errors.Is(routeErr, errNoChatConversation) && !errors.Is(routeErr, errRouteDisabled) {
-		b.cfg.Logger.Warn("conversation route not recorded; a card this task files cannot report back",
-			"task", taskID, "session", sessionID, "err", routeErr)
-		routeLost = true
+	if b.cfg.Executor == ExecutorAX {
+		run.routeRecorded.Store(false)
+	} else {
+		recordCtx, cancelRecord := context.WithTimeout(taskCtx, b.cfg.APIConnectRetry+routeTimeout)
+		originDone := make(chan struct{})
+		go func() {
+			defer close(originDone)
+			b.recordOrigin(recordCtx, sessionID, run.origin)
+		}()
+		// Recorded before the first turn, so a card any turn files finds it;
+		// every turn of the task is the same session and conversation. Best
+		// effort: the task runs either way, and a failure is said in the answer.
+		routeErr := b.recordRoute(recordCtx, sessionID, run.origin)
+		<-originDone
+		cancelRecord()
+		if routeErr != nil && !errors.Is(routeErr, errNoChatConversation) && !errors.Is(routeErr, errRouteDisabled) {
+			b.cfg.Logger.Warn("conversation route not recorded; a card this task files cannot report back",
+				"task", taskID, "session", sessionID, "err", routeErr)
+			routeLost = true
+		}
+		// Only a recorded route lets a card's post reach the conversation, so only
+		// then may the terminal keep the ask for those posts to settle (cardsMark).
+		run.routeRecorded.Store(routeErr == nil)
 	}
-	// Only a recorded route lets a card's post reach the conversation, so only
-	// then may the terminal keep the ask for those posts to settle (cardsMark).
-	run.routeRecorded.Store(routeErr == nil)
 	// Only a console, MCP or A2A door turn waits on its cards in turn
 	// (#5170, #5180); every other turn ends at its acknowledgement, as
 	// before the in-turn wait.

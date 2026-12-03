@@ -1,10 +1,13 @@
 package hermesbridge
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +21,7 @@ import (
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	axv1alpha1 "github.com/google/ax/pkg/apis/v1alpha1"
+	"github.com/nats-io/nats.go/jetstream"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -26,10 +30,13 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
 )
 
 const (
-	// ExecutorAX runs each turn inside an AX task sandbox over atenet-router.
+	// ExecutorAX runs each turn inside a single-container AX task over atenet-router.
 	ExecutorAX = "ax"
 
 	// DefaultAXServerAddr is the in-cluster gRPC address for ax-server.
@@ -40,8 +47,6 @@ const (
 	DefaultAXTaskName = "platform-agent"
 	// DefaultAXAgentGatewayName is the default AX Gateway bound to agent tasks.
 	DefaultAXAgentGatewayName = "kube-agents-agent-gw"
-	// DefaultAXSandboxGatewayName is the default AX Gateway bound to paired sandbox tasks.
-	DefaultAXSandboxGatewayName = "kube-agents-sandbox-gw"
 	// DefaultAXGatewayName aliases DefaultAXAgentGatewayName.
 	DefaultAXGatewayName = DefaultAXAgentGatewayName
 	// DefaultAXTaskCPU is the default CPU limit for created AX tasks.
@@ -50,6 +55,8 @@ const (
 	DefaultAXTaskMemory = "1Gi"
 	// DefaultAXNamespace is the fallback Kubernetes namespace for in-cluster service DNS names.
 	DefaultAXNamespace = "kubeagents-system"
+	// DefaultAXOIDCIssuerURL is the default OIDC issuer URL for ATE actor tokens.
+	DefaultAXOIDCIssuerURL = "https://idp.ate-system.svc"
 	// DefaultAtenetRouterAddr is the in-cluster gRPC address for atenet-router.
 	DefaultAtenetRouterAddr = "atenet-router.ate-system.svc.cluster.local:443"
 	// DefaultAtenetServerName is the TLS server name for atenet-router.
@@ -60,15 +67,12 @@ const (
 	DefaultAtenetCAFile = "/run/servicedns-ca/trust-bundle.pem"
 
 	axTargetActorHeader       = "ate-target-actor"
-	axSandboxTaskSuffix       = "-sandbox"
-	axPlatformHermesHome      = "/root/.hermes-platform"
-	axClusterHermesHome       = "/root/.hermes-cluster"
-	axAgentSSHProxyBinary     = "/usr/local/bin/ax-sandbox-ssh-proxy"
-	axSandboxDefaultWorkdir   = "/workspace"
-	axSandboxDefaultPATH      = "/opt/vcs/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-	axSandboxEgressCAPath     = "/run/ate/egress-trust-bundle/trust-bundle.pem"
-	axSandboxTokenFile        = "/ax/token"
-	axSandboxKubeconfigPath   = "/home/agent/.kube/config"
+	axCoreAgentBinary         = "/usr/local/bin/core-agent-harness"
+	axPlatformPersonaDir      = "/usr/share/kube-agents/persona/platform"
+	axDefaultWorkdir          = "/workspace"
+	axEgressCAPath            = "/run/ate/egress-trust-bundle/trust-bundle.pem"
+	axTokenFile               = "/ax/token"
+	axHistoryKVPrefix         = "ax-history."
 	axActorJWTExpirationSecs  = int64(900)
 	axStdinChunkBytes         = 64 << 10
 	axResumeInitialBackoff    = 200 * time.Millisecond
@@ -83,19 +87,12 @@ const (
 	credentialProxyAudienceID = "kubeagents-credential-proxy"
 )
 
-var (
-	clusterAgentPrefixRe = regexp.MustCompile(`^@(cluster-agent-[A-Za-z0-9-]+)(?:\s+(?s:(.*)))?$`)
-	ansiEscapeRe         = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
-	hermesSessionLineRe  = regexp.MustCompile(`(?m)^session_id:[ \t]*\S+[ \t]*\r?\n?`)
-)
+var clusterAgentPrefixRe = regexp.MustCompile(`^@(cluster-agent-[A-Za-z0-9-]+)(?:\s+(?s:(.*)))?$`)
 
 // RouteClusterAgentPrompt extracts an optional @cluster-agent-NNN target prefix from prompt.
 func RouteClusterAgentPrompt(defaultTask, prompt string) (targetTask, cleanPrompt string, err error) {
 	trimmedLeft := strings.TrimLeftFunc(prompt, unicode.IsSpace)
 	if !strings.HasPrefix(trimmedLeft, "@cluster-agent-") {
-		if strings.HasSuffix(defaultTask, axSandboxTaskSuffix) {
-			return "", "", fmt.Errorf("default task %q must not end with %s", defaultTask, axSandboxTaskSuffix)
-		}
 		return defaultTask, prompt, nil
 	}
 	matches := clusterAgentPrefixRe.FindStringSubmatch(trimmedLeft)
@@ -103,9 +100,6 @@ func RouteClusterAgentPrompt(defaultTask, prompt string) (targetTask, cleanPromp
 		return "", "", fmt.Errorf("malformed @cluster-agent target prefix")
 	}
 	targetTask = matches[1]
-	if strings.HasSuffix(targetTask, axSandboxTaskSuffix) {
-		return "", "", fmt.Errorf("target task %q must not address a sandbox task", targetTask)
-	}
 	cleanPrompt = strings.TrimSpace(matches[2])
 	if cleanPrompt == "" {
 		return "", "", fmt.Errorf("prompt after @%s is empty", targetTask)
@@ -124,11 +118,15 @@ type axExecutor struct {
 	gatewayMu       sync.Mutex
 	gatewaysEnsured map[string]bool
 
-	lifecycleMu        sync.Mutex
-	activeTurns        map[string]int
-	activeSandboxExecs map[string]int
-	touchedSandboxes   map[string]bool
-	lifecycleLocks     map[string]*sync.Mutex
+	lifecycleMu    sync.Mutex
+	activeTurns    map[string]int
+	lifecycleLocks map[string]*sync.Mutex
+
+	sessionTurns sessionTurns
+
+	historyMu  sync.Mutex
+	historyKV  jetstream.KeyValue
+	memHistory map[string][]json.RawMessage
 
 	resumeInitialBackoff   time.Duration
 	resumeMaxBackoff       time.Duration
@@ -183,9 +181,8 @@ func newAXExecutor(cfg Config) (*axExecutor, error) {
 		procClient:             ateenvv1alpha.NewProcessServiceClient(routerConn),
 		gatewaysEnsured:        make(map[string]bool),
 		activeTurns:            make(map[string]int),
-		activeSandboxExecs:     make(map[string]int),
-		touchedSandboxes:       make(map[string]bool),
 		lifecycleLocks:         make(map[string]*sync.Mutex),
+		memHistory:             make(map[string][]json.RawMessage),
 		resumeInitialBackoff:   axResumeInitialBackoff,
 		resumeMaxBackoff:       axResumeMaxBackoff,
 		resumeRetryWindow:      axResumeRetryWindow,
@@ -194,6 +191,12 @@ func newAXExecutor(cfg Config) (*axExecutor, error) {
 		suspendTimeout:         axSuspendTimeout,
 		getProcessPollInterval: axGetProcessPollInterval,
 	}, nil
+}
+
+func (e *axExecutor) setHistoryKV(kv jetstream.KeyValue) {
+	e.historyMu.Lock()
+	e.historyKV = kv
+	e.historyMu.Unlock()
 }
 
 func buildAtenetTLSCredentials(caFile, certFile, serverName string) (credentials.TransportCredentials, error) {
@@ -267,6 +270,10 @@ func (e *axExecutor) platformAgentName() string {
 	return DefaultAXTaskName
 }
 
+func (e *axExecutor) inferenceGatewayURL() string {
+	return fmt.Sprintf("http://inference-gateway.%s.svc.cluster.local", e.serviceNamespace())
+}
+
 func (e *axExecutor) kubeProxyURL() string {
 	return fmt.Sprintf("https://%s-kube-proxy.%s.svc:8443", e.platformAgentName(), e.serviceNamespace())
 }
@@ -275,17 +282,20 @@ func (e *axExecutor) credentialProxyURL() string {
 	return fmt.Sprintf("https://%s-credential-proxy.%s.svc:%d", e.platformAgentName(), e.serviceNamespace(), credentialProxyTLSPort)
 }
 
-func (e *axExecutor) sandboxBrokerURL() string {
-	if configured := strings.TrimSpace(e.cfg.AXSandboxBrokerURL); configured != "" {
-		return configured
+func (e *axExecutor) axModelName() string {
+	model := strings.TrimSpace(e.cfg.APIModel)
+	if model == "" || model == "hermes-default" {
+		return DefaultAPIModel
 	}
-	return fmt.Sprintf("https://%s-a2a-sandbox-broker.%s.svc:8098%s", e.platformAgentName(), e.serviceNamespace(), SandboxBrokerExecPath)
+	return model
 }
 
+// buildAgentGateway returns the single AX Gateway for the agent task.
 func (e *axExecutor) buildAgentGateway(atespace string) *axv1alpha1.Gateway {
 	ns := e.serviceNamespace()
 	agentName := e.platformAgentName()
-	brokerSvc := agentName + "-a2a-sandbox-broker"
+	kubeProxySvc := agentName + "-kube-proxy"
+	credProxySvc := agentName + "-credential-proxy"
 	return &axv1alpha1.Gateway{
 		Metadata: &axv1alpha1.ObjectMeta{
 			Atespace: atespace,
@@ -302,51 +312,6 @@ func (e *axExecutor) buildAgentGateway(atespace string) *axv1alpha1.Gateway {
 						Ports: &ateapipb.Ports{Numbers: []int32{80}},
 					},
 				},
-				{
-					Http: &ateapipb.HttpRule{
-						Hostnames: []string{
-							"hindsight-api." + ns + ".svc.cluster.local",
-							"hindsight-api." + ns + ".svc",
-						},
-						Ports: &ateapipb.Ports{Numbers: []int32{8888}},
-					},
-				},
-				{
-					Https: &ateapipb.HttpsRule{
-						Hostnames: []string{
-							brokerSvc + "." + ns + ".svc",
-							brokerSvc + "." + ns + ".svc.cluster.local",
-						},
-						Ports: &ateapipb.Ports{Numbers: []int32{8098}},
-						Effects: &ateapipb.HttpRuleEffects{
-							ReplaceHeaders: []*ateapipb.CredentialHeader{{
-								Header: "Authorization",
-								Prefix: "Bearer ",
-								ActorJwt: &ateapipb.ActorJwtSource{
-									Audiences:         []string{DefaultAXSandboxBrokerAudience},
-									ExpirationSeconds: axActorJWTExpirationSecs,
-								},
-							}},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-func (e *axExecutor) buildSandboxGateway(atespace string) *axv1alpha1.Gateway {
-	ns := e.serviceNamespace()
-	agentName := e.platformAgentName()
-	kubeProxySvc := agentName + "-kube-proxy"
-	credProxySvc := agentName + "-credential-proxy"
-	return &axv1alpha1.Gateway{
-		Metadata: &axv1alpha1.ObjectMeta{
-			Atespace: atespace,
-			Name:     e.cfg.AXSandboxGatewayName,
-		},
-		Spec: &axv1alpha1.GatewaySpec{
-			Egress: []*ateapipb.EgressRule{
 				{
 					Https: &ateapipb.HttpsRule{
 						Hostnames: []string{
@@ -396,13 +361,8 @@ func (e *axExecutor) ensureGateways(ctx context.Context, atespace string) error 
 	if e.gatewaysEnsured[atespace] {
 		return nil
 	}
-	for _, desired := range []*axv1alpha1.Gateway{
-		e.buildAgentGateway(atespace),
-		e.buildSandboxGateway(atespace),
-	} {
-		if strings.TrimSpace(desired.GetMetadata().GetName()) == "" {
-			continue
-		}
+	desired := e.buildAgentGateway(atespace)
+	if strings.TrimSpace(desired.GetMetadata().GetName()) != "" {
 		if err := e.reconcileGateway(ctx, desired); err != nil {
 			return err
 		}
@@ -451,17 +411,6 @@ func (e *axExecutor) taskKey(atespace, targetTask string) string {
 	return atespace + "/" + targetTask
 }
 
-func (e *axExecutor) getTaskLock(key string) *sync.Mutex {
-	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
-	lk, ok := e.lifecycleLocks[key]
-	if !ok {
-		lk = &sync.Mutex{}
-		e.lifecycleLocks[key] = lk
-	}
-	return lk
-}
-
 func (e *axExecutor) acquireTurn(key string) *sync.Mutex {
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
@@ -472,66 +421,6 @@ func (e *axExecutor) acquireTurn(key string) *sync.Mutex {
 		e.lifecycleLocks[key] = lk
 	}
 	return lk
-}
-
-func (e *axExecutor) acquireSandboxExec(atespace, callerTask, sandboxTask string) *sync.Mutex {
-	agentKey := e.taskKey(atespace, callerTask)
-	sandboxKey := e.taskKey(atespace, sandboxTask)
-	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
-	e.touchedSandboxes[agentKey] = true
-	e.activeSandboxExecs[sandboxKey]++
-	lk, ok := e.lifecycleLocks[sandboxKey]
-	if !ok {
-		lk = &sync.Mutex{}
-		e.lifecycleLocks[sandboxKey] = lk
-	}
-	return lk
-}
-
-func (e *axExecutor) releaseSandboxExec(atespace, callerTask, sandboxTask string, sandboxLock *sync.Mutex) {
-	agentKey := e.taskKey(atespace, callerTask)
-	sandboxKey := e.taskKey(atespace, sandboxTask)
-
-	e.lifecycleMu.Lock()
-	e.activeSandboxExecs[sandboxKey]--
-	if e.activeSandboxExecs[sandboxKey] < 0 {
-		e.activeSandboxExecs[sandboxKey] = 0
-	}
-	shouldSuspendOrphan := e.activeSandboxExecs[sandboxKey] == 0 && e.activeTurns[agentKey] == 0
-	e.lifecycleMu.Unlock()
-	if !shouldSuspendOrphan {
-		return
-	}
-
-	sandboxLock.Lock()
-	defer sandboxLock.Unlock()
-
-	e.lifecycleMu.Lock()
-	stillIdle := e.activeSandboxExecs[sandboxKey] == 0 && e.activeTurns[agentKey] == 0
-	if stillIdle {
-		delete(e.touchedSandboxes, agentKey)
-	}
-	e.lifecycleMu.Unlock()
-	if !stillIdle {
-		return
-	}
-
-	// When multiple bridge replicas serve the sandbox-broker Service, another
-	// replica may currently own an active turn for callerTask. Keep the paired
-	// sandbox warm while callerTask is WORKING; the turn owner suspends both on
-	// turn completion.
-	checkCtx, cancel := context.WithTimeout(context.Background(), e.suspendTimeout)
-	caller, err := e.axClient.GetTask(checkCtx, &axv1alpha1.GetTaskRequest{
-		Atespace: atespace,
-		Name:     callerTask,
-	})
-	cancel()
-	if err == nil && caller.GetStatus().GetState() == axv1alpha1.TaskState_TASK_STATE_WORKING {
-		return
-	}
-
-	e.suspendSingleTask(atespace, sandboxTask)
 }
 
 func (e *axExecutor) releaseTurnAndMaybeSuspend(atespace, targetTask string, taskLock *sync.Mutex) {
@@ -559,44 +448,6 @@ func (e *axExecutor) releaseTurnAndMaybeSuspend(atespace, targetTask string, tas
 	}
 
 	e.suspendSingleTask(atespace, targetTask)
-	e.maybeSuspendPairedSandbox(atespace, targetTask)
-}
-
-func (e *axExecutor) maybeSuspendPairedSandbox(atespace, targetTask string) {
-	agentKey := e.taskKey(atespace, targetTask)
-	sandboxTask := targetTask + axSandboxTaskSuffix
-	sandboxKey := e.taskKey(atespace, sandboxTask)
-	sandboxLock := e.getTaskLock(sandboxKey)
-
-	sandboxLock.Lock()
-	defer sandboxLock.Unlock()
-
-	e.lifecycleMu.Lock()
-	agentIdle := e.activeTurns[agentKey] == 0
-	sandboxExecIdle := e.activeSandboxExecs[sandboxKey] == 0
-	wasTouched := e.touchedSandboxes[agentKey]
-	if agentIdle && sandboxExecIdle {
-		delete(e.touchedSandboxes, agentKey)
-	}
-	e.lifecycleMu.Unlock()
-	if !agentIdle || !sandboxExecIdle {
-		return
-	}
-
-	if wasTouched {
-		e.suspendSingleTask(atespace, sandboxTask)
-		return
-	}
-
-	checkCtx, cancel := context.WithTimeout(context.Background(), e.suspendTimeout)
-	defer cancel()
-	sbTask, err := e.axClient.GetTask(checkCtx, &axv1alpha1.GetTaskRequest{
-		Atespace: atespace,
-		Name:     sandboxTask,
-	})
-	if err == nil && sbTask.GetStatus().GetState() == axv1alpha1.TaskState_TASK_STATE_WORKING {
-		e.suspendSingleTask(atespace, sandboxTask)
-	}
 }
 
 func (e *axExecutor) suspendSingleTask(atespace, taskName string) {
@@ -610,12 +461,18 @@ func (e *axExecutor) suspendSingleTask(atespace, taskName string) {
 	}
 }
 
-// RunTurn ensures the target AX agent task is active, runs one Hermes turn, and suspends idle paired tasks.
+// RunTurn ensures the target AX task is active, runs one core-agent-harness turn, and suspends the task when idle.
 func (e *axExecutor) RunTurn(ctx context.Context, sessionID, prompt string) (string, error) {
 	targetTask, cleanPrompt, err := RouteClusterAgentPrompt(e.cfg.AXDefaultTask, prompt)
 	if err != nil {
 		return "", err
 	}
+	releaseSession := e.sessionTurns.acquire(ctx, sessionID)
+	if releaseSession == nil {
+		return "", ctx.Err()
+	}
+	defer releaseSession()
+
 	atespace := e.cfg.AXAtespace
 	key := e.taskKey(atespace, targetTask)
 	taskLock := e.acquireTurn(key)
@@ -625,14 +482,7 @@ func (e *axExecutor) RunTurn(ctx context.Context, sessionID, prompt string) (str
 	if err != nil {
 		return "", err
 	}
-	return e.execInActor(ctx, atespace, targetTask, actor, sessionID, cleanPrompt)
-}
-
-func axHermesHomeForTask(targetTask string) string {
-	if strings.HasPrefix(targetTask, "cluster-agent-") {
-		return axClusterHermesHome
-	}
-	return axPlatformHermesHome
+	return e.execInActor(ctx, atespace, actor, sessionID, cleanPrompt)
 }
 
 func (e *axExecutor) gkeEnvVars() []*axv1alpha1.EnvVar {
@@ -661,54 +511,6 @@ func (e *axExecutor) applyGKEEnv(dst map[string]string) {
 	}
 }
 
-// ExecInPairedSandbox ensures callerTask's 1-to-1 paired sandbox task is active and executes command inside it.
-func (e *axExecutor) ExecInPairedSandbox(
-	ctx context.Context,
-	atespace, callerTask, command, cwd string,
-	callerEnv map[string]string,
-	stdinBytes []byte,
-) ([]byte, []byte, int32, error) {
-	if strings.HasSuffix(callerTask, axSandboxTaskSuffix) {
-		return nil, nil, 0, fmt.Errorf("caller task %q must not be a sandbox task", callerTask)
-	}
-	sandboxTask := callerTask + axSandboxTaskSuffix
-	sandboxLock := e.acquireSandboxExec(atespace, callerTask, sandboxTask)
-	defer e.releaseSandboxExec(atespace, callerTask, sandboxTask, sandboxLock)
-
-	actor, err := e.ensureAndResumeTask(ctx, atespace, sandboxTask, sandboxLock, e.createLazySandboxTask)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-
-	workdir := strings.TrimSpace(cwd)
-	if workdir == "" {
-		workdir = axSandboxDefaultWorkdir
-	}
-	mergedEnv := map[string]string{
-		"HOME":                        "/home/agent",
-		"HERMES_HOME":                 "/opt/data",
-		"PLATFORM_AGENT_HOME":         "/opt/data",
-		"KUBECONFIG":                  axSandboxKubeconfigPath,
-		"KUBE_PROXY_URL":              e.kubeProxyURL(),
-		"KUBE_PROXY_CA_FILE":          axSandboxEgressCAPath,
-		"SSL_CERT_FILE":               axSandboxEgressCAPath,
-		"CREDENTIAL_PROXY_URL":        e.credentialProxyURL(),
-		"CREDENTIAL_PROXY_TOKEN_FILE": axSandboxTokenFile,
-		"PATH":                        axSandboxDefaultPATH,
-	}
-	e.applyGKEEnv(mergedEnv)
-	for k, v := range callerEnv {
-		mergedEnv[k] = v
-	}
-
-	return e.runProcessInActor(ctx, atespace, actor, actorProcessSpec{
-		Command: []string{"/bin/bash", "-c", command},
-		Cwd:     workdir,
-		Env:     mergedEnv,
-		Stdin:   stdinBytes,
-	})
-}
-
 type lazyTaskCreator func(ctx context.Context, atespace, taskName string) (*axv1alpha1.Task, error)
 
 func (e *axExecutor) ensureAndResumeTask(
@@ -735,16 +537,16 @@ func (e *axExecutor) ensureAndResumeTask(
 		return "", fmt.Errorf("get or create AX task %s/%s: %w", atespace, targetTask, err)
 	}
 
-	if isTaskWorkingAndReady(task) {
+	if isTaskRunningAndReady(task) {
 		return task.GetStatus().GetActor(), nil
 	}
 
-	if task.GetStatus().GetState() != axv1alpha1.TaskState_TASK_STATE_WORKING {
+	if task.GetStatus().GetState() != axv1alpha1.TaskState_TASK_STATE_RUNNING {
 		resumed, err := e.resumeWithBackoff(ctx, atespace, targetTask)
 		if err != nil {
 			return "", fmt.Errorf("resume AX task %s/%s: %w", atespace, targetTask, err)
 		}
-		if isTaskWorkingAndReady(resumed) {
+		if isTaskRunningAndReady(resumed) {
 			return resumed.GetStatus().GetActor(), nil
 		}
 	}
@@ -773,11 +575,11 @@ func (e *axExecutor) ensureAndResumeTask(
 			}
 			return "", fmt.Errorf("poll AX task %s/%s: %w", atespace, targetTask, err)
 		}
-		if isTaskWorkingAndReady(task) {
+		if isTaskRunningAndReady(task) {
 			return task.GetStatus().GetActor(), nil
 		}
 
-		needsResume := task.GetStatus().GetState() != axv1alpha1.TaskState_TASK_STATE_WORKING ||
+		needsResume := task.GetStatus().GetState() != axv1alpha1.TaskState_TASK_STATE_RUNNING ||
 			!hasTaskConditionTrue(task, axv1alpha1.ConditionWorkspaceReady)
 		if needsResume && time.Since(lastResume) >= e.reResumeInterval {
 			lastResume = time.Now()
@@ -785,7 +587,7 @@ func (e *axExecutor) ensureAndResumeTask(
 			if resumeErr != nil && status.Code(resumeErr) != codes.FailedPrecondition {
 				return "", fmt.Errorf("re-resume AX task %s/%s: %w", atespace, targetTask, resumeErr)
 			}
-			if isTaskWorkingAndReady(resumed) {
+			if isTaskRunningAndReady(resumed) {
 				return resumed.GetStatus().GetActor(), nil
 			}
 		}
@@ -806,11 +608,19 @@ func (e *axExecutor) buildTaskResources() *axv1alpha1.ResourcesSpec {
 	}
 }
 
+// createLazyAgentTask creates the single-container AX Task with empty Commands.
 func (e *axExecutor) createLazyAgentTask(ctx context.Context, atespace, targetTask string) (*axv1alpha1.Task, error) {
-	env := []*axv1alpha1.EnvVar{{
-		Name:  "SANDBOX_BROKER_URL",
-		Value: e.sandboxBrokerURL(),
-	}}
+	env := []*axv1alpha1.EnvVar{
+		{Name: "GOOGLE_GEMINI_BASE_URL", Value: e.inferenceGatewayURL()},
+		{Name: "KUBE_PROXY_URL", Value: e.kubeProxyURL()},
+		{Name: "KUBE_PROXY_CA_FILE", Value: axEgressCAPath},
+		{Name: "CREDENTIAL_PROXY_URL", Value: e.credentialProxyURL()},
+		{Name: "CREDENTIAL_PROXY_CA_FILE", Value: axEgressCAPath},
+		{Name: "CREDENTIAL_PROXY_TOKEN_FILE", Value: axTokenFile},
+		{Name: "SSL_CERT_FILE", Value: axEgressCAPath},
+		{Name: "HOME", Value: "/home/agent"},
+		{Name: "PLATFORM_AGENT_HOME", Value: "/opt/data"},
+	}
 	env = append(env, e.gkeEnvVars()...)
 	spec := &axv1alpha1.TaskSpec{
 		Debug: true,
@@ -818,33 +628,12 @@ func (e *axExecutor) createLazyAgentTask(ctx context.Context, atespace, targetTa
 			Image:     strings.TrimSpace(e.cfg.AXAgentImage),
 			Resources: e.buildTaskResources(),
 		},
-		Commands: []string{axAgentSSHProxyBinary},
-		Env:      env,
+		Env: env,
 	}
 	if gw := strings.TrimSpace(e.cfg.AXAgentGatewayName); gw != "" {
 		spec.Gateway = &axv1alpha1.GatewayRef{Name: gw}
 	}
 	return e.createOrGetTask(ctx, atespace, targetTask, spec)
-}
-
-func (e *axExecutor) createLazySandboxTask(ctx context.Context, atespace, sandboxTask string) (*axv1alpha1.Task, error) {
-	env := []*axv1alpha1.EnvVar{
-		{Name: "KUBE_PROXY_URL", Value: e.kubeProxyURL()},
-		{Name: "CREDENTIAL_PROXY_URL", Value: e.credentialProxyURL()},
-	}
-	env = append(env, e.gkeEnvVars()...)
-	spec := &axv1alpha1.TaskSpec{
-		Debug: true,
-		Profile: &axv1alpha1.Profile{
-			Image:     strings.TrimSpace(e.cfg.AXSandboxImage),
-			Resources: e.buildTaskResources(),
-		},
-		Env: env,
-	}
-	if gw := strings.TrimSpace(e.cfg.AXSandboxGatewayName); gw != "" {
-		spec.Gateway = &axv1alpha1.GatewayRef{Name: gw}
-	}
-	return e.createOrGetTask(ctx, atespace, sandboxTask, spec)
 }
 
 func (e *axExecutor) createOrGetTask(ctx context.Context, atespace, taskName string, spec *axv1alpha1.TaskSpec) (*axv1alpha1.Task, error) {
@@ -921,12 +710,12 @@ func isReconnectableStreamError(err error) bool {
 	return code == codes.Unavailable || code == codes.DeadlineExceeded || code == codes.Aborted
 }
 
-func isTaskWorkingAndReady(task *axv1alpha1.Task) bool {
+func isTaskRunningAndReady(task *axv1alpha1.Task) bool {
 	if task == nil || task.GetStatus() == nil {
 		return false
 	}
 	st := task.GetStatus()
-	return st.GetState() == axv1alpha1.TaskState_TASK_STATE_WORKING &&
+	return st.GetState() == axv1alpha1.TaskState_TASK_STATE_RUNNING &&
 		strings.TrimSpace(st.GetActor()) != "" &&
 		hasTaskConditionTrue(task, axv1alpha1.ConditionReady)
 }
@@ -950,32 +739,273 @@ type actorProcessSpec struct {
 	Stdin   []byte
 }
 
-func (e *axExecutor) execInActor(ctx context.Context, atespace, targetTask, actor, sessionID, cleanPrompt string) (string, error) {
+func axToolPolicy() (coreagentwire.Policy, error) {
+	grant, err := (toolgrant.Policy{
+		ReadFiles: true,
+		Shell:     true,
+	}).CoreAgent(axDefaultWorkdir)
+	if err != nil {
+		return coreagentwire.Policy{}, fmt.Errorf("build core-agent tool policy: %w", err)
+	}
+	return coreagentwire.Policy{
+		Tools:           grant.Builtins,
+		Allow:           grant.Allow,
+		Deny:            grant.Deny,
+		WebSearch:       grant.GeminiGoogleSearch,
+		AnyShellCommand: grant.AnyShellCommand,
+	}, nil
+}
+
+func (e *axExecutor) historyKey(sessionID string) string {
+	return axHistoryKVPrefix + sessionID
+}
+
+func (e *axExecutor) loadHistory(ctx context.Context, sessionID string) ([]json.RawMessage, error) {
+	e.historyMu.Lock()
+	kv := e.historyKV
+	if kv == nil {
+		cached := e.memHistory[sessionID]
+		e.historyMu.Unlock()
+		return cloneRawMessages(cached), nil
+	}
+	e.historyMu.Unlock()
+
+	entry, err := kv.Get(ctx, e.historyKey(sessionID))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read AX session history %s: %w", sessionID, err)
+	}
+	raw := entry.Value()
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	plain, err := decodeHistoryPayload(raw)
+	if err != nil {
+		return nil, fmt.Errorf("decode AX session history %s: %w", sessionID, err)
+	}
+	var history []json.RawMessage
+	if err := json.Unmarshal(plain, &history); err != nil {
+		return nil, fmt.Errorf("unmarshal AX session history %s: %w", sessionID, err)
+	}
+	return history, nil
+}
+
+func (e *axExecutor) saveHistory(ctx context.Context, sessionID string, history []json.RawMessage) error {
+	e.historyMu.Lock()
+	kv := e.historyKV
+	if kv == nil {
+		e.memHistory[sessionID] = cloneRawMessages(history)
+		e.historyMu.Unlock()
+		return nil
+	}
+	e.historyMu.Unlock()
+
+	payload, err := encodeHistoryPayload(history)
+	if err != nil {
+		return fmt.Errorf("encode AX session history %s: %w", sessionID, err)
+	}
+	if _, err := kv.Put(ctx, e.historyKey(sessionID), payload); err != nil {
+		return fmt.Errorf("write AX session history %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+func encodeHistoryPayload(history []json.RawMessage) ([]byte, error) {
+	plain, err := json.Marshal(history)
+	if err != nil {
+		return nil, err
+	}
+	if len(plain) > coreagentwire.MaxEnvelopeBytes {
+		return nil, fmt.Errorf("history size %d exceeds %d bytes", len(plain), coreagentwire.MaxEnvelopeBytes)
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(plain); err != nil {
+		_ = gz.Close()
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func decodeHistoryPayload(raw []byte) ([]byte, error) {
+	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		gz, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		plain, err := io.ReadAll(io.LimitReader(gz, coreagentwire.MaxEnvelopeBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(plain) > coreagentwire.MaxEnvelopeBytes {
+			return nil, fmt.Errorf("decompressed history exceeds %d bytes", coreagentwire.MaxEnvelopeBytes)
+		}
+		return plain, nil
+	}
+	if len(raw) > coreagentwire.MaxEnvelopeBytes {
+		return nil, fmt.Errorf("raw history exceeds %d bytes", coreagentwire.MaxEnvelopeBytes)
+	}
+	return raw, nil
+}
+
+func cloneRawMessages(src []json.RawMessage) []json.RawMessage {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]json.RawMessage, len(src))
+	for i, item := range src {
+		dst[i] = append(json.RawMessage(nil), item...)
+	}
+	return dst
+}
+
+func foldHistory(prior, pending []json.RawMessage) []json.RawMessage {
+	updated := cloneRawMessages(prior)
+	for _, ev := range pending {
+		if coreagentwire.IsHistoryBoundary(ev) {
+			updated = nil
+		}
+		updated = append(updated, append(json.RawMessage(nil), ev...))
+	}
+	return updated
+}
+
+type decodedCoreAgentTurn struct {
+	sawResult bool
+	result    coreagentwire.Event
+	pending   []json.RawMessage
+}
+
+func decodeCoreAgentOutput(stdout []byte) (decodedCoreAgentTurn, error) {
+	reader := bufio.NewReaderSize(bytes.NewReader(stdout), 64<<10)
+	var (
+		out    decodedCoreAgentTurn
+		inited bool
+		ended  bool
+	)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return decodedCoreAgentTurn{}, fmt.Errorf("read core-agent-harness output: %w", err)
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > coreagentwire.MaxEnvelopeBytes {
+			return decodedCoreAgentTurn{}, fmt.Errorf("core-agent-harness output line exceeds %d bytes", coreagentwire.MaxEnvelopeBytes)
+		}
+		if len(trimmed) > 0 {
+			var ev coreagentwire.Event
+			if uErr := json.Unmarshal(trimmed, &ev); uErr != nil {
+				return decodedCoreAgentTurn{}, fmt.Errorf("decode core-agent-harness event: %w", uErr)
+			}
+			switch {
+			case ev.Type == coreagentwire.TypeInit:
+				if !inited && !ended {
+					inited = true
+				}
+			case ev.Type == coreagentwire.TypeResult && ev.Failed && !inited && !ended:
+				ended = true
+				out.sawResult = true
+				out.result = ev
+			case inited && !ended:
+				switch ev.Type {
+				case coreagentwire.TypeEvent:
+					if len(ev.Event) > 0 {
+						out.pending = append(out.pending, append(json.RawMessage(nil), ev.Event...))
+					}
+				case coreagentwire.TypeResult:
+					ended = true
+					out.sawResult = true
+					out.result = ev
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (e *axExecutor) execInActor(ctx context.Context, atespace, actor, sessionID, cleanPrompt string) (string, error) {
+	history, err := e.loadHistory(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	policy, err := axToolPolicy()
+	if err != nil {
+		return "", err
+	}
+	envelopeBytes, err := json.Marshal(coreagentwire.Envelope{
+		Message: cleanPrompt,
+		Session: sessionID,
+		History: history,
+		Policy:  policy,
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode core-agent envelope: %w", err)
+	}
+	if len(envelopeBytes) > coreagentwire.MaxEnvelopeBytes {
+		return "", fmt.Errorf("core-agent envelope exceeds %d bytes", coreagentwire.MaxEnvelopeBytes)
+	}
+	envelopeBytes = append(envelopeBytes, '\n')
+
 	env := map[string]string{
-		"HERMES_DOCKER_EXEC_AS_ROOT": "1",
-		"HOME":                       "/root",
-		"HERMES_HOME":                axHermesHomeForTask(targetTask),
-		"HERMES_SESSION_ID":          sessionID,
-		"HERMES_SESSION_KEY":         sessionID,
+		"HERMES_SESSION_ID": sessionID,
 	}
 	e.applyGKEEnv(env)
+
 	stdoutBytes, stderrBytes, exitCode, err := e.runProcessInActor(ctx, atespace, actor, actorProcessSpec{
-		Command: []string{"hermes", "chat", "-Q", "--yolo", "-q", cleanPrompt},
-		Env:     env,
+		Command: []string{
+			axCoreAgentBinary,
+			"--model", e.axModelName(),
+			"--persona-dir", axPlatformPersonaDir,
+			"--persona-required",
+		},
+		Cwd:   axDefaultWorkdir,
+		Env:   env,
+		Stdin: envelopeBytes,
 	})
 	if err != nil {
 		return "", err
 	}
 
-	cleanedOut := cleanHermesOutput(string(stdoutBytes))
-	cleanedErr := cleanHermesOutput(string(stderrBytes))
-	if exitCode != 0 && cleanedOut == "" {
-		if cleanedErr != "" {
-			return "", fmt.Errorf("hermes exited with code %d: %s", exitCode, cleanedErr)
+	decoded, err := decodeCoreAgentOutput(stdoutBytes)
+	if err != nil {
+		stderrText := strings.TrimSpace(string(stderrBytes))
+		if stderrText != "" {
+			return "", fmt.Errorf("%w (exit %d; stderr: %s)", err, exitCode, stderrText)
 		}
-		return "", fmt.Errorf("hermes exited with code %d", exitCode)
+		return "", fmt.Errorf("%w (exit %d)", err, exitCode)
 	}
-	return cleanedOut, nil
+	if !decoded.sawResult {
+		stderrText := strings.TrimSpace(string(stderrBytes))
+		if stderrText != "" {
+			return "", fmt.Errorf("core-agent-harness exited with code %d without a result event: %s", exitCode, stderrText)
+		}
+		return "", fmt.Errorf("core-agent-harness exited with code %d without a result event", exitCode)
+	}
+	if decoded.result.Failed {
+		msg := strings.TrimSpace(decoded.result.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(string(stderrBytes))
+		}
+		if msg == "" {
+			return "", fmt.Errorf("core-agent-harness turn failed (exit %d)", exitCode)
+		}
+		return "", fmt.Errorf("core-agent-harness turn failed: %s", msg)
+	}
+
+	updatedHistory := foldHistory(history, decoded.pending)
+	if err := e.saveHistory(ctx, sessionID, updatedHistory); err != nil {
+		return "", err
+	}
+	return decoded.result.Text, nil
 }
 
 func (e *axExecutor) runProcessInActor(ctx context.Context, atespace, actor string, spec actorProcessSpec) ([]byte, []byte, int32, error) {
@@ -1137,10 +1167,4 @@ func (e *axExecutor) waitForProcessExit(ctx context.Context, processID, targetHe
 		case <-ticker.C:
 		}
 	}
-}
-
-func cleanHermesOutput(raw string) string {
-	withoutANSI := ansiEscapeRe.ReplaceAllString(raw, "")
-	withoutSession := hermesSessionLineRe.ReplaceAllString(withoutANSI, "")
-	return strings.TrimSpace(withoutSession)
 }
