@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AX Fleet &amp; Actor Status Board</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="conn-dot" aria-hidden="true"></span>
+      <div>
+        <h1 class="brand-title">AX Fleet &amp; Actor Status Board</h1>
+        <p class="brand-sub">Shared gVisor Worker Packing &amp; Out-of-Sandbox Zero-Secret Boundary</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span class="badge badge-mode" id="mode-badge">CONNECTING</span>
+      <span class="badge badge-drift" id="drift-badge">GATEWAY SYNCED</span>
+      <span class="meta-clock" id="last-updated">Waiting for snapshot...</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Top KPI Strip -->
+    <section class="kpi-strip" aria-label="Key Performance Indicators">
+      <article class="kpi-card">
+        <div class="kpi-header">
+          <span class="kpi-label">Registered AX Fleet</span>
+          <span class="kpi-tag" id="kpi-atespace">atespace: default</span>
+        </div>
+        <div class="kpi-primary">
+          <span class="kpi-big" id="kpi-total">0</span>
+          <span class="kpi-unit">AX Tasks</span>
+        </div>
+        <div class="kpi-metrics-row">
+          <div class="kpi-pill kpi-pill-running">
+            <span class="pill-val" id="kpi-running">0</span>
+            <span class="pill-lbl">Running</span>
+          </div>
+          <div class="kpi-pill kpi-pill-suspended">
+            <span class="pill-val" id="kpi-suspended">0</span>
+            <span class="pill-lbl">Suspended (0 CPU)</span>
+          </div>
+          <div class="kpi-pill kpi-pill-drifted">
+            <span class="pill-val" id="kpi-drifted">0</span>
+            <span class="pill-lbl">Drifted</span>
+          </div>
+        </div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-header">
+          <span class="kpi-label">Shared gVisor Workers</span>
+          <span class="kpi-tag" id="kpi-pool-name">WorkerPool/gvisor-pool</span>
+        </div>
+        <div class="kpi-primary">
+          <span class="kpi-big" id="kpi-workers-ready">0/0</span>
+          <span class="kpi-unit" id="kpi-active-actors">0 live Actors packed</span>
+        </div>
+        <div class="consolidation-wrap">
+          <div class="consolidation-head">
+            <span id="kpi-consolidation-label">Compute consolidation vs. always-on Pods</span>
+            <strong class="emerald-text" id="kpi-consolidation-pct">0%</strong>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="kpi-consolidation-bar"></div>
+          </div>
+          <p class="kpi-footnote" id="kpi-node-usage">Node usage: --</p>
+        </div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-header">
+          <span class="kpi-label">Zero-Secret Boundary</span>
+          <span class="kpi-tag" id="kpi-gateway-name">kube-agents-agent-gw</span>
+        </div>
+        <div class="kpi-primary">
+          <span class="kpi-big emerald-text" id="kpi-sandbox-secrets">0</span>
+          <span class="kpi-unit">credentials in sandbox &amp; GCS snapshots</span>
+        </div>
+        <div class="kpi-metrics-row">
+          <div class="kpi-pill kpi-pill-ok">
+            <span class="pill-val" id="kpi-policy-parity">205/205</span>
+            <span class="pill-lbl">Policy Parity</span>
+          </div>
+          <div class="kpi-pill kpi-pill-ok">
+            <span class="pill-val" id="kpi-oidc-pct">100%</span>
+            <span class="pill-lbl">OIDC Actor JWT</span>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Visual Hero: Interactive 251-Agent Fleet Matrix -->
+    <section class="panel fleet-panel" aria-label="Registered AX Fleet Matrix">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">AX Fleet Matrix</h2>
+          <p class="panel-sub">Click any agent tile to inspect Actor UID, worker placement, gateway revision, and lifecycle timestamps.</p>
+        </div>
+        <div class="fleet-controls">
+          <div class="filter-group" id="filter-group" role="group" aria-label="State filters">
+            <button type="button" class="filter-btn active" data-filter="all">All</button>
+            <button type="button" class="filter-btn" data-filter="Running">Running</button>
+            <button type="button" class="filter-btn" data-filter="Suspended">Suspended</button>
+            <button type="button" class="filter-btn" data-filter="Transitioning">Transitioning</button>
+            <button type="button" class="filter-btn" data-filter="Attention">Drifted / Failed</button>
+          </div>
+          <input type="search" id="fleet-search" class="search-input" placeholder="Filter agent..." aria-label="Filter agents by name">
+        </div>
+      </div>
+
+      <div class="legend">
+        <span class="legend-item"><span class="swatch swatch-running"></span>Running (live gVisor Actor)</span>
+        <span class="legend-item"><span class="swatch swatch-suspended"></span>Suspended (0 CPU, GCS snapshot)</span>
+        <span class="legend-item"><span class="swatch swatch-transitioning"></span>Starting / Suspending</span>
+        <span class="legend-item"><span class="swatch swatch-danger"></span>Failed / Drifted</span>
+        <span class="legend-item"><span class="swatch swatch-special"></span>Platform / Session Agent</span>
+      </div>
+
+      <div class="fleet-grid" id="fleet-grid" role="list"></div>
+    </section>
+
+    <!-- Lower Two-Column Row: Worker Pool Packing + Security Proxy Feed -->
+    <div class="lower-grid">
+      <section class="panel" aria-label="Live Worker Pool Packing">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Live Worker Pool Packing</h2>
+            <p class="panel-sub">Real-time Actor execution across shared gVisor worker pods</p>
+          </div>
+        </div>
+        <div class="workers-grid" id="workers-grid"></div>
+      </section>
+
+      <section class="panel" aria-label="Out-of-Sandbox Security Proxy Feed">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Out-of-Sandbox Security Proxy Feed</h2>
+            <p class="panel-sub">Structured allow, refuse, and redaction decisions from kube-proxy &amp; credential-proxy</p>
+          </div>
+          <div class="proxy-counters">
+            <span class="counter-chip chip-allow" id="proxy-allow-count">0 allowed</span>
+            <span class="counter-chip chip-refuse" id="proxy-refuse-count">0 refused</span>
+            <span class="counter-chip chip-redact" id="proxy-redact-count">0 redacted</span>
+          </div>
+        </div>
+        <div class="proxy-feed" id="proxy-feed"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Right-hand Slide-Over Detail Drawer -->
+  <aside class="drawer" id="detail-drawer" aria-hidden="true" aria-label="Agent Task Details">
+    <div class="drawer-header">
+      <div>
+        <span class="drawer-kicker" id="drawer-mode">EPHEMERAL</span>
+        <h2 class="drawer-title" id="drawer-title">Select an agent</h2>
+      </div>
+      <button type="button" class="drawer-close" id="drawer-close" aria-label="Close detail drawer">&times;</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
