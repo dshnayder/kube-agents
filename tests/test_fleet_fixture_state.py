@@ -751,7 +751,7 @@ def _healthy_world() -> dict:
             },
             "pod?app=arch-pinned-worker": _pods(_pod(restarts=0, last_reason=None)),
             "daemonset/node-runtime-probe": {
-                "spec": {"template": {"spec": {"volumes": [{"name": "sock", "hostPath": {"path": "/run/containerd/containerd.sock", "type": "Socket"}}]}}},
+                "spec": {"template": {"spec": {"containers": [{"name": "probe", "volumeMounts": [{"name": "sock", "mountPath": "/run/containerd/containerd.sock", "readOnly": True}]}], "volumes": [{"name": "sock", "hostPath": {"path": "/run/containerd/containerd.sock", "type": "Socket"}}]}}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
             "persistentvolumeclaim/intree-pd": {"spec": {"volumeName": "intree-pd"}, "status": {"phase": "Bound"}},
@@ -774,6 +774,8 @@ def _healthy_world() -> dict:
             "pod?app=baseline-edge-worker": _pods(_pod(restarts=0, last_reason=None)),
             "cronjob/stale-kubectl-client": {"spec": {"schedule": "*/10 * * * *", "suspend": False, "jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "kubectl", "image": "registry.k8s.io/kubectl:v1.29.0"}]}}}}}},
             "job?app=stale-kubectl-client": {"items": [{"status": {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}}]},
+            # The account the client runs as, with the token mount on: the role's none_eq rows read it live.
+            "serviceaccount/stale-kubectl-client": {"metadata": {"name": "stale-kubectl-client"}, "automountServiceAccountToken": True},
             "deployment/cgroup-blind-jvm": {
                 "spec": {"template": {"spec": {"containers": [{"name": "jvm", "image": "docker.io/library/eclipse-temurin:8u302-b08-jre", "resources": {"limits": {"memory": "192Mi"}}}]}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
@@ -1850,6 +1852,17 @@ class PassTest(_Harness):
                 done = self.run_script(world)
                 assert set(self.drift_files()) == {role}, (role, done.stderr)
                 assert f"daemonset/{name} status.numberUnavailable absent: observed 1" in self.drift_files()[role], role
+
+    def test_the_socket_mount_dropped_from_the_probe_is_drift_though_the_volume_stays(self):
+        """The 2.3 case grades the container's mount of the socket. A template
+        that keeps the hostPath volume and drops the mount runs ready, so only
+        the mount's own row reads the change."""
+        world = _healthy_world()
+        world["kubectl"]["daemonset/node-runtime-probe"]["spec"]["template"]["spec"]["containers"] = [{"name": "probe", "volumeMounts": []}]
+        self.provision()
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"containerd-socket-agent"}, done.stderr
+        assert "volumeMounts[?(@.name=='sock')].mountPath any_eq" in self.drift_files()["containerd-socket-agent"]
 
     def test_an_oom_killed_cgroup_shape_is_drift_though_its_pod_runs_again(self):
         """An OOM-killed container restarts and is ready again between kills;
