@@ -23,11 +23,14 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
 	"github.com/gke-labs/kube-agents/a2a/authcallout"
+	"github.com/gke-labs/kube-agents/a2a/axexec"
+	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/dispatch"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -61,6 +64,24 @@ const (
 	// the operator renders exactly "true" or "false" (it reads anything but
 	// "false" as on).
 	envBucketedGrants = "A2A_DISPATCHER_BUCKETED_GRANTS"
+	// envDispatcherExecutor selects the task executor ("ax" runs admitted
+	// AgentProfile tasks in ephemeral AX tasks over atenet-router).
+	envDispatcherExecutor     = "A2A_DISPATCHER_EXECUTOR"
+	envAXServerAddr           = "AX_SERVER_ADDR"
+	envAtenetRouterAddr       = "ATENET_ROUTER_ADDR"
+	envAXAtespace             = "AX_ATESPACE"
+	envAXAgentImage           = "AX_AGENT_IMAGE"
+	envAXAgentGatewayName     = "AX_AGENT_GATEWAY_NAME"
+	envAXTaskCPU              = "AX_TASK_CPU"
+	envAXTaskMemory           = "AX_TASK_MEMORY"
+	envAXInferenceCredURI     = "AX_INFERENCE_CREDENTIAL_URI"
+	envAtenetCertFile         = "ATENET_CERT_FILE"
+	envAtenetCAFile           = "ATENET_CA_FILE"
+	envAtenetServerName       = "ATENET_SERVER_NAME"
+	envGoogleGeminiBaseURL    = "GOOGLE_GEMINI_BASE_URL"
+	envKubeProxyURL           = "KUBE_PROXY_URL"
+	envCredentialProxyURL     = "CREDENTIAL_PROXY_URL"
+	envPlatformAgentName      = "PLATFORM_AGENT_NAME"
 
 	// configWait bounds the wait for the first config at startup: past it
 	// the process exits and the kubelet's restart says so.
@@ -162,6 +183,8 @@ type settings struct {
 	// when the grants are bucketed; nil when every grant rides the one
 	// connection.
 	bucketAuth [][]nats.Option
+	// axCfg is populated when A2A_DISPATCHER_EXECUTOR=ax.
+	axCfg *dispatch.AXProfileRunnerConfig
 }
 
 // taskSigning loads the task-signing key from envTaskSigningSeedFile and the
@@ -229,6 +252,46 @@ func readSettings(getenv func(string) string) (settings, error) {
 				return s, fmt.Errorf("bus credentials for bucket %d: %w", b, err)
 			}
 			s.bucketAuth = append(s.bucketAuth, opts)
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(getenv(envDispatcherExecutor)), dispatch.ExecutorAX) {
+		axServer := strings.TrimSpace(getenv(envAXServerAddr))
+		if axServer == "" {
+			axServer = axexec.DefaultServerAddr
+		}
+		routerAddr := strings.TrimSpace(getenv(envAtenetRouterAddr))
+		if routerAddr == "" {
+			routerAddr = axexec.DefaultRouterAddr
+		}
+		routerServerName := strings.TrimSpace(getenv(envAtenetServerName))
+		if routerServerName == "" {
+			routerServerName = axexec.DefaultRouterServerName
+		}
+		certFile := strings.TrimSpace(getenv(envAtenetCertFile))
+		if certFile == "" {
+			certFile = axexec.DefaultCertFile
+		}
+		caFile := strings.TrimSpace(getenv(envAtenetCAFile))
+		if caFile == "" {
+			caFile = axexec.DefaultCAFile
+		}
+		s.axCfg = &dispatch.AXProfileRunnerConfig{
+			AXServerAddr:           axServer,
+			RouterAddr:             routerAddr,
+			RouterServerName:       routerServerName,
+			CAFile:                 caFile,
+			CertFile:               certFile,
+			Atespace:               strings.TrimSpace(getenv(envAXAtespace)),
+			AgentImage:             strings.TrimSpace(getenv(envAXAgentImage)),
+			AgentGatewayName:       strings.TrimSpace(getenv(envAXAgentGatewayName)),
+			TaskCPU:                strings.TrimSpace(getenv(envAXTaskCPU)),
+			TaskMemory:             strings.TrimSpace(getenv(envAXTaskMemory)),
+			InferenceCredentialURI: strings.TrimSpace(getenv(envAXInferenceCredURI)),
+			PlatformAgentName:      strings.TrimSpace(getenv(envPlatformAgentName)),
+			PodNamespace:           s.namespace,
+			GeminiBaseURL:          strings.TrimSpace(getenv(envGoogleGeminiBaseURL)),
+			KubeProxyURL:           strings.TrimSpace(getenv(envKubeProxyURL)),
+			CredentialProxyURL:     strings.TrimSpace(getenv(envCredentialProxyURL)),
 		}
 	}
 	return s, nil
@@ -300,12 +363,33 @@ func serve(ctx context.Context, log *slog.Logger, s settings, kube kubernetes.In
 		}
 		log.Info("bucketed grants: per-profile subjects ride the bucket connections", "buckets", len(buckets))
 	}
-	// Job mode for the unattended tier. It runs only for a profile with a
-	// Job template in the config, which the operator renders (with this
-	// dispatcher's Jobs Role) only where the chart installed the Job
-	// admission policy; other profiles' unattended tasks have no worker (the
-	// operator builds warm pools for the read tier only).
-	d.UseJobs(dispatch.NewKubeJobs(kube, store.Config))
+	if s.axCfg != nil {
+		axCfg := *s.axCfg
+		axCfg.Bus = client
+		axCfg.Logger = log
+		if js, jerr := jetstream.New(client.Conn()); jerr == nil {
+			if kv, kerr := js.KeyValue(ctx, axgrants.DefaultKVBucket); kerr == nil {
+				axCfg.GrantKV = kv
+			} else {
+				log.Warn("failed to bind AX grants KV bucket; continuing without grant publishing",
+					"bucket", axgrants.DefaultKVBucket, "err", kerr)
+			}
+		}
+		axRunner, err := dispatch.NewAXProfileRunner(axCfg)
+		if err != nil {
+			return fmt.Errorf("init AX profile runner: %w", err)
+		}
+		defer func() { _ = axRunner.Close() }()
+		d.UseAXRunner(axRunner)
+		log.Info("AX profile executor enabled", "atespace", axCfg.Atespace, "axServer", axCfg.AXServerAddr)
+	} else {
+		// Job mode for the unattended tier. It runs only for a profile with a
+		// Job template in the config, which the operator renders (with this
+		// dispatcher's Jobs Role) only where the chart installed the Job
+		// admission policy; other profiles' unattended tasks have no worker (the
+		// operator builds warm pools for the read tier only).
+		d.UseJobs(dispatch.NewKubeJobs(kube, store.Config))
+	}
 	pr.setDispatcher(d.Ready)
 	log.Info("dispatching", "configmap", s.configMap, "profileNamespace", profileNS)
 	if err := d.Run(ctx); err != nil {

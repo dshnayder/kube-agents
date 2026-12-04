@@ -257,6 +257,30 @@ func dispatcherIdentity(agent *agentv1alpha1.PlatformAgent, ns string, profiles,
 		)
 		stops = append(stops, a2aDispatchStopPrefix+p+".*")
 	}
+	publish := append(perProfile,
+		"$KV.PROFILE_LEASES.>",
+		"$JS.API.STREAM.INFO."+leases,
+		"$JS.API.DIRECT.GET."+leases+".>",
+		"$JS.API.CONSUMER.CREATE."+leases+".>",
+		"$JS.API.CONSUMER.DELETE."+leases+".*",
+		// The key listing and watch run an ordered push consumer with
+		// flow control, which the client answers on $JS.FC. Listings
+		// as large as a test can make didn't reach flow control (the
+		// listing is headers-only), so this is held for the larger
+		// ones that do, as the gateway's and the bridge's are.
+		"$JS.FC."+leases+".>",
+		"a2a.dispatch.*.*.*",
+		"a2a.cap.verify."+a2aDispatcherUser,
+		"_INBOX."+a2aDispatcherUser+".>",
+	)
+	if effectiveAXEnabled(agent) {
+		publish = append(publish,
+			"$KV."+a2aRuntimeStateBucket+".ax-grant.>",
+			"$JS.API.STREAM.INFO."+a2aKVStreamPrefix+a2aRuntimeStateBucket,
+			"$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-grant.>",
+			"a2a.tasks.*.*.events",
+		)
+	}
 	return a2aIdentity{
 		user:    a2aDispatcherUser,
 		account: a2aAccountControl,
@@ -264,22 +288,7 @@ func dispatcherIdentity(agent *agentv1alpha1.PlatformAgent, ns string, profiles,
 			"hands tasks to workers, and fails a task it can't run (#3655)",
 		auth:           a2aAuthCallout,
 		serviceAccount: a2aServiceAccountName(ns, a2aDispatcherName(agent)),
-		publish: append(perProfile,
-			"$KV.PROFILE_LEASES.>",
-			"$JS.API.STREAM.INFO."+leases,
-			"$JS.API.DIRECT.GET."+leases+".>",
-			"$JS.API.CONSUMER.CREATE."+leases+".>",
-			"$JS.API.CONSUMER.DELETE."+leases+".*",
-			// The key listing and watch run an ordered push consumer with
-			// flow control, which the client answers on $JS.FC. Listings
-			// as large as a test can make didn't reach flow control (the
-			// listing is headers-only), so this is held for the larger
-			// ones that do, as the gateway's and the bridge's are.
-			"$JS.FC."+leases+".>",
-			"a2a.dispatch.*.*.*",
-			"a2a.cap.verify."+a2aDispatcherUser,
-			"_INBOX."+a2aDispatcherUser+".>",
-		),
+		publish:        publish,
 		subscribe: append(stops,
 			"a2a.dispatch.*.*.*.accept",
 			"a2a.dispatch.*.*.*.lease",
@@ -373,6 +382,61 @@ func buildA2ADispatcherDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.De
 	for k, v := range selector {
 		podLabels[k] = v
 	}
+	env := []corev1.EnvVar{
+		{Name: "NATS_URL", Value: a2aNATSClientURL(agent)},
+		a2aNATSCAFileEnvVar(),
+		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
+			FieldPath: "metadata.namespace",
+		}}},
+		{Name: "DISPATCH_CONFIGMAP", Value: a2aDispatchConfigName(agent)},
+		{Name: a2aTaskSigningSeedFileEnvVar, Value: a2aTaskSigningSeedMountPath + "/" + a2aTaskSigningSeedFile},
+		a2aTaskCredentialMaxLifetimeEnv(agent),
+		// The same switch as the dispatcher's map entry,
+		// so the process opens its bucket connections
+		// exactly when the callout splits its grants.
+		{Name: a2aDispatcherBucketedGrantsEnvVar, Value: strconv.FormatBool(a2aDispatcherBucketedGrants())},
+		tiersEnv,
+	}
+	volumeMounts := []corev1.VolumeMount{
+		a2aBusTokenVolumeMount(),
+		a2aNATSCABundleMount(),
+		{Name: a2aTaskSigningSeedVolume, MountPath: a2aTaskSigningSeedMountPath, ReadOnly: true},
+		tiersMount,
+	}
+	volumes := []corev1.Volume{
+		a2aBusTokenVolumeSource(),
+		a2aNATSCABundleVolume(agent),
+		a2aTaskSigningSeedVolumeSource(agent),
+		tiersVolume,
+	}
+	if effectiveAXEnabled(agent) {
+		agentImage := resolveAgentImage(agent.Spec.Deployment, defaultPlatformAgentImage())
+		env = append(env,
+			corev1.EnvVar{Name: "A2A_DISPATCHER_EXECUTOR", Value: a2aBridgeExecutorAX},
+			corev1.EnvVar{Name: axServerAddrEnvVar, Value: axServerAddr()},
+			corev1.EnvVar{Name: atenetRouterAddrEnvVar, Value: atenetRouterAddr()},
+			corev1.EnvVar{Name: "AX_ATESPACE", Value: axAtespaceFor(agent)},
+			corev1.EnvVar{Name: axAgentImageEnvVar, Value: resolveAXAgentImage(agentImage)},
+			corev1.EnvVar{Name: axAgentGatewayNameEnvVar, Value: axAgentGatewayNameFor(agent)},
+			corev1.EnvVar{Name: axTaskCPUEnvVar, Value: axTaskCPUFor(agent)},
+			corev1.EnvVar{Name: axTaskMemoryEnvVar, Value: axTaskMemoryFor(agent)},
+			corev1.EnvVar{Name: axInferenceCredentialURIEnvVar, Value: axInferenceCredentialURI(agent)},
+			corev1.EnvVar{Name: "PLATFORM_AGENT_NAME", Value: agent.Name},
+			corev1.EnvVar{Name: "ATENET_CERT_FILE", Value: axPodIdentityCertFile},
+			corev1.EnvVar{Name: "ATENET_CA_FILE", Value: axOIDCCAFile},
+			corev1.EnvVar{Name: "GOOGLE_GEMINI_BASE_URL", Value: fmt.Sprintf("http://%s.%s.svc.cluster.local", inferenceGatewayServiceName, agent.Namespace)},
+			corev1.EnvVar{Name: "KUBE_PROXY_URL", Value: axKubeProxyServiceURL(agent)},
+			corev1.EnvVar{Name: "CREDENTIAL_PROXY_URL", Value: fmt.Sprintf("https://%s-credential-proxy.%s.svc:%d", agent.Name, agent.Namespace, credentialProxyTLSPort)},
+		)
+		volumeMounts = append(volumeMounts,
+			corev1.VolumeMount{Name: axServiceDNSCAName, MountPath: axServiceDNSCAMountPath, ReadOnly: true},
+			corev1.VolumeMount{Name: axPodIdentityVolumeName, MountPath: axPodIdentityMountPath, ReadOnly: true},
+		)
+		volumes = append(volumes,
+			buildServiceDNSClusterTrustBundleVolume(),
+			buildPodIdentityCertificateVolume(),
+		)
+	}
 	return &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace, Labels: a2aLabels(agent, "dispatcher")},
@@ -403,27 +467,12 @@ func buildA2ADispatcherDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.De
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Containers: []corev1.Container{{
-						Name:       a2aDispatcherContainerName,
-						Image:      a2aDispatcherImage(),
-						WorkingDir: "/",
-						Env: []corev1.EnvVar{
-							{Name: "NATS_URL", Value: a2aNATSClientURL(agent)},
-							a2aNATSCAFileEnvVar(),
-							{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
-								FieldPath: "metadata.namespace",
-							}}},
-							{Name: "DISPATCH_CONFIGMAP", Value: a2aDispatchConfigName(agent)},
-							{Name: a2aTaskSigningSeedFileEnvVar, Value: a2aTaskSigningSeedMountPath + "/" + a2aTaskSigningSeedFile},
-							a2aTaskCredentialMaxLifetimeEnv(agent),
-							// The same switch as the dispatcher's map entry,
-							// so the process opens its bucket connections
-							// exactly when the callout splits its grants.
-							{Name: a2aDispatcherBucketedGrantsEnvVar, Value: strconv.FormatBool(a2aDispatcherBucketedGrants())},
-							tiersEnv,
-						},
-						VolumeMounts: []corev1.VolumeMount{a2aBusTokenVolumeMount(), a2aNATSCABundleMount(),
-							{Name: a2aTaskSigningSeedVolume, MountPath: a2aTaskSigningSeedMountPath, ReadOnly: true}, tiersMount},
-						Ports: []corev1.ContainerPort{{Name: "status", ContainerPort: a2aDispatcherStatusPort}},
+						Name:         a2aDispatcherContainerName,
+						Image:        a2aDispatcherImage(),
+						WorkingDir:   "/",
+						Env:          env,
+						VolumeMounts: volumeMounts,
+						Ports:        []corev1.ContainerPort{{Name: "status", ContainerPort: a2aDispatcherStatusPort}},
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 								Path: "/readyz", Port: intstr.FromInt32(a2aDispatcherStatusPort),
@@ -441,7 +490,7 @@ func buildA2ADispatcherDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.De
 						Resources:       a2aDispatcherResources(),
 						SecurityContext: hardenedSecurityContext(),
 					}},
-					Volumes: []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent), a2aTaskSigningSeedVolumeSource(agent), tiersVolume},
+					Volumes: volumes,
 				},
 			},
 		},
@@ -1109,22 +1158,28 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to ensure the A2A task-signing key for the dispatcher: %w", err)
 	}
-	jobTemplates := dispatchJobTemplates(agent, profiles, imageVolumes, signingKey.Public)
-	// Each tier's inference gateway key, once the gateway serves it, into the
-	// one rendering both readers take (inference_key_callers.go).
-	withTierInferenceKeys(jobTemplates, inferenceKeyCallersFrom(ctx))
-	// And kube-proxy for the worker's kubectl, by the pass's reading, as the
-	// warm pools get it (kube_proxy_profiles.go). On keep each template keeps
-	// what its applied param has. A failed read of those is the profile
-	// namespace's failure, handled below with the others: no param is
-	// rewritten on a guess, Job mode is off for the pass as for any failed
-	// read of the params (the dispatcher's Jobs Role and its templates come
-	// back on the next), and the agent's own namespace carries on.
-	routeErr := r.routeDispatchJobTemplates(ctx, agent, jobTemplates)
+	var jobTemplates map[string]profileJobTemplates
+	var routeErr error
 	// Wanted: the chart's signal, and the policy in the cluster as
 	// rendered. A read that answers neither way changes nothing.
-	signal := dispatcherJobPolicyRendered()
+	// In AX mode, AgentProfile tasks run in ephemeral AX tasks instead of
+	// Kubernetes Jobs, so skip rendering DispatchJobTemplate ConfigMaps.
+	signal := !effectiveAXEnabled(agent) && dispatcherJobPolicyRendered()
 	jobMode := signal
+	if !effectiveAXEnabled(agent) {
+		jobTemplates = dispatchJobTemplates(agent, profiles, imageVolumes, signingKey.Public)
+		// Each tier's inference gateway key, once the gateway serves it, into the
+		// one rendering both readers take (inference_key_callers.go).
+		withTierInferenceKeys(jobTemplates, inferenceKeyCallersFrom(ctx))
+		// And kube-proxy for the worker's kubectl, by the pass's reading, as the
+		// warm pools get it (kube_proxy_profiles.go). On keep each template keeps
+		// what its applied param has. A failed read of those is the profile
+		// namespace's failure, handled below with the others: no param is
+		// rewritten on a guess, Job mode is off for the pass as for any failed
+		// read of the params (the dispatcher's Jobs Role and its templates come
+		// back on the next), and the agent's own namespace carries on.
+		routeErr = r.routeDispatchJobTemplates(ctx, agent, jobTemplates)
+	}
 	if jobMode {
 		ok, why, err := r.dispatcherJobPolicyInPlace(ctx)
 		if err != nil {

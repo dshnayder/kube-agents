@@ -281,6 +281,7 @@ type Dispatcher struct {
 	// workers (breaker.go), and jobs runs unattended tasks (job.go).
 	breakers *breakers
 	jobs     JobRunner
+	axRunner ProfileAXRunner
 	// stopSubs is the live subscription to each profile's stop subject, and
 	// stopped the stops heard live, by profile/task (stop.go).
 	stopSubs map[string]lib.Subscription
@@ -386,7 +387,7 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 	}
 	return &Dispatcher{
 		cfg: cfg, bus: bus, src: src, pool: pool, verifier: verifier, log: log, now: time.Now,
-		mint: mint, taskKeys: taskKeys, taskMaxLifetime: maxLifetime,
+		mint: mint, taskKeys: taskKeys, taskMaxLifetime: maxLifetime, axRunner: cfg.AXRunner,
 		active:     map[holdKey]*holding{},
 		offers:     map[offerKey]chan lib.DispatchAccept{},
 		waiting:    map[holdKey]waiting{},
@@ -888,6 +889,11 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
 	h.trigger, h.claims = adm.trigger, adm.claims
 	h.script = adm.script
+
+	if d.axRunner != nil {
+		d.runAX(ctx, log, del, snap, prof, h)
+		return
+	}
 
 	// Job mode needs the profile's Job template; without it (the chart
 	// didn't install the Job admission policy) the task goes to the (profile,

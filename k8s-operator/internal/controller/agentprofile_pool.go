@@ -747,6 +747,13 @@ func buildProfileCABundle(agent *agentv1alpha1.PlatformAgent, data map[string]st
 // kept even with no pool. bundleCopied says the caller copied the bundle this
 // pass (before publishing Job templates), so it isn't copied again.
 func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, resolved map[string]agentProfileResolution, bundleCopied, keepBundle bool) error {
+	// In AX mode, AgentProfile tasks run in ephemeral AX tasks instead of warm-pool pods.
+	if effectiveAXEnabled(agent) {
+		if keepBundle {
+			return r.deleteProfilePoolsExcept(ctx, agent, nil)
+		}
+		return goerrors.Join(r.deleteProfilePoolsExcept(ctx, agent, nil), r.deleteProfileCABundle(ctx, agent))
+	}
 	imageVolumes := r.imageVolumeSupported(agent)
 	callers := inferenceKeyCallersFrom(ctx)
 	var pools []*appsv1.Deployment

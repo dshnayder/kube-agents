@@ -989,3 +989,189 @@ func TestAXExecutionBackendOptInAndOverrides(t *testing.T) {
 		}
 	})
 }
+
+func TestAXDispatcherDeploymentAndIdentities(t *testing.T) {
+	baseAgent := func(backend string) *agentv1alpha1.PlatformAgent {
+		return &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system"},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				ExecutionBackend: backend,
+				AX: &agentv1alpha1.AXBackendSpec{
+					Atespace:         "prod-space",
+					AgentGatewayName: "custom-gw",
+					TaskCPU:          "1",
+					TaskMemory:       "2Gi",
+				},
+			},
+		}
+	}
+
+	envMap := func(c corev1.Container) map[string]string {
+		out := map[string]string{}
+		for _, e := range c.Env {
+			out[e.Name] = e.Value
+		}
+		return out
+	}
+	hasVolume := func(vols []corev1.Volume, name string) bool {
+		for _, v := range vols {
+			if v.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	hasMount := func(mounts []corev1.VolumeMount, name string) bool {
+		for _, m := range mounts {
+			if m.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	hasGrant := func(grants []string, target string) bool {
+		for _, g := range grants {
+			if g == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("AX_ENABLED=true configures dispatcher for AX execution", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "true")
+		agent := baseAgent("")
+		dep := buildA2ADispatcherDeployment(agent)
+		c := dep.Spec.Template.Spec.Containers[0]
+		envs := envMap(c)
+		wantEnvs := map[string]string{
+			"A2A_DISPATCHER_EXECUTOR": "ax",
+			"AX_SERVER_ADDR":          defaultAXServerAddr,
+			"ATENET_ROUTER_ADDR":      defaultAtenetRouterAddr,
+			"AX_ATESPACE":             "prod-space",
+			"AX_AGENT_GATEWAY_NAME":   "custom-gw",
+			"AX_TASK_CPU":             "1",
+			"AX_TASK_MEMORY":          "2Gi",
+			"ATENET_CERT_FILE":        axPodIdentityCertFile,
+			"ATENET_CA_FILE":          axOIDCCAFile,
+			"KUBE_PROXY_URL":          axKubeProxyServiceURL(agent),
+		}
+		for k, want := range wantEnvs {
+			if got := envs[k]; got != want {
+				t.Errorf("dispatcher env %s = %q, want %q", k, got, want)
+			}
+		}
+		if !hasVolume(dep.Spec.Template.Spec.Volumes, axServiceDNSCAName) || !hasVolume(dep.Spec.Template.Spec.Volumes, axPodIdentityVolumeName) {
+			t.Errorf("expected servicedns-ca and podidentity volumes on AX dispatcher Deployment")
+		}
+		if !hasMount(c.VolumeMounts, axServiceDNSCAName) || !hasMount(c.VolumeMounts, axPodIdentityVolumeName) {
+			t.Errorf("expected servicedns-ca and podidentity mounts on AX dispatcher container")
+		}
+
+		id := dispatcherIdentity(agent, agent.Namespace, nil, nil)
+		for _, want := range []string{
+			"$KV.runtime-state.ax-grant.>",
+			"$JS.API.STREAM.INFO.KV_runtime-state",
+			"a2a.tasks.*.*.events",
+		} {
+			if !hasGrant(id.publish, want) {
+				t.Errorf("AX dispatcher identity missing publish grant %q", want)
+			}
+		}
+	})
+
+	t.Run("pods backend or AX_ENABLED off omits AX dispatcher config and grants", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			axEnabled string
+			backend   string
+		}{
+			{name: "AX_ENABLED off", axEnabled: "", backend: ""},
+			{name: "pods override", axEnabled: "true", backend: agentv1alpha1.ExecutionBackendPods},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("AX_ENABLED", tc.axEnabled)
+				agent := baseAgent(tc.backend)
+				dep := buildA2ADispatcherDeployment(agent)
+				c := dep.Spec.Template.Spec.Containers[0]
+				envs := envMap(c)
+				if got := envs["A2A_DISPATCHER_EXECUTOR"]; got != "" {
+					t.Errorf("A2A_DISPATCHER_EXECUTOR = %q, want empty", got)
+				}
+				if hasVolume(dep.Spec.Template.Spec.Volumes, axPodIdentityVolumeName) || hasVolume(dep.Spec.Template.Spec.Volumes, axServiceDNSCAName) {
+					t.Errorf("non-AX dispatcher Deployment must not mount AX volumes")
+				}
+				id := dispatcherIdentity(agent, agent.Namespace, nil, nil)
+				if hasGrant(id.publish, "$KV.runtime-state.ax-grant.>") || hasGrant(id.publish, "a2a.tasks.*.*.events") {
+					t.Errorf("non-AX dispatcher identity must not carry AX grants: %v", id.publish)
+				}
+			})
+		}
+	})
+}
+
+func TestAXModeSkipsProfilePoolsAndJobTemplates(t *testing.T) {
+	ctx := context.Background()
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system"},
+	}
+	profile := agentv1alpha1.AgentProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-audit", Namespace: agent.Namespace},
+		Spec: agentv1alpha1.AgentProfileSpec{
+			AllowedTiers: []string{"read"},
+			Harness: agentv1alpha1.AgentProfileHarness{
+				Image: "example.com/worker:latest",
+			},
+		},
+	}
+	profiles := []agentv1alpha1.AgentProfile{profile}
+	resolved := resolveAgentProfileIdentities(agent, profiles)
+	caCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: a2aNATSCABundleName(agent), Namespace: agent.Namespace},
+		Data:       map[string]string{"ca.crt": "test-ca"},
+	}
+
+	t.Run("AX_ENABLED=true skips warm-pool Deployment rendering", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "true")
+		scheme := setupScheme()
+		cl := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(agent, caCM).
+			WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+			Build()
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+
+		if err := r.reconcileProfilePools(ctx, agent, profiles, resolved, false, false); err != nil {
+			t.Fatalf("reconcileProfilePools(AX): %v", err)
+		}
+		var deps appsv1.DeploymentList
+		if err := cl.List(ctx, &deps, client.InNamespace(profileNamespaceName(agent))); err != nil {
+			t.Fatalf("list profile pool Deployments: %v", err)
+		}
+		if len(deps.Items) != 0 {
+			t.Fatalf("expected 0 warm-pool Deployments in AX mode, got %d", len(deps.Items))
+		}
+	})
+
+	t.Run("non-AX mode renders warm-pool Deployment", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "")
+		scheme := setupScheme()
+		cl := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(agent, caCM).
+			WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+			Build()
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+
+		if err := r.reconcileProfilePools(ctx, agent, profiles, resolved, false, false); err != nil {
+			t.Fatalf("reconcileProfilePools(non-AX): %v", err)
+		}
+		var deps appsv1.DeploymentList
+		if err := cl.List(ctx, &deps, client.InNamespace(profileNamespaceName(agent))); err != nil {
+			t.Fatalf("list profile pool Deployments: %v", err)
+		}
+		if len(deps.Items) != 1 {
+			t.Fatalf("expected 1 warm-pool Deployment in non-AX mode, got %d", len(deps.Items))
+		}
+	})
+}

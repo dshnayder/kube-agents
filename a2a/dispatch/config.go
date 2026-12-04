@@ -145,6 +145,9 @@ type Config struct {
 	// they are minted, the callout's A2A_TASK_CREDENTIAL_MAX_LIFETIME. Zero
 	// means the callout's default.
 	TaskCredentialMaxLifetime time.Duration
+	// AXRunner, when non-nil, runs admitted AgentProfile tasks inside ephemeral
+	// AX tasks instead of warm-pool pods or Kubernetes Jobs.
+	AXRunner ProfileAXRunner
 }
 
 // DefaultConfig is every default.

@@ -71,6 +71,9 @@ var errHeldBack = errors.New("held back at admission")
 // listed its pods yet says nothing, so a dispatcher just started refuses
 // nothing on it.
 func (d *Dispatcher) noRunner(prof lib.DispatchProfile, tier string) bool {
+	if d.axRunner != nil {
+		return false
+	}
 	if !d.cfg.unattendedFor(prof, tier) || d.jobRunner(prof, tier) {
 		return false
 	}
@@ -159,8 +162,9 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	}
 	// A task whose credential would carry a write permit runs in its own
 	// one-pod Job, never on a pool pod: with no Job runner for its tier it
-	// is refused, not run without one.
-	if carriesPermit(changeRequested, cluster) && !d.jobRunner(prof, tier) {
+	// is refused, not run without one. Under AX mode each task already runs in
+	// its own ephemeral AX task.
+	if carriesPermit(changeRequested, cluster) && d.axRunner == nil && !d.jobRunner(prof, tier) {
 		return admitted{}, &refusal{ReasonChangeNeedsJob, fmt.Sprintf("this change runs in its own Job, and profile %s has no Job runner at tier %s", prof.Name, tier)}, nil
 	}
 	// A child of the current half-open probe is part of the probe's own
