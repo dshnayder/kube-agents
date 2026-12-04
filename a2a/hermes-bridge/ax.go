@@ -84,6 +84,7 @@ const (
 	axLabelTaskMode       = axexec.LabelTaskMode
 	axLabelBaseTask       = axexec.LabelBaseTask
 	axLabelSessionHash    = axexec.LabelSessionHash
+	axLabelGatewayHash    = axexec.LabelGatewayHash
 )
 
 var clusterAgentPrefixRe = regexp.MustCompile(`^@(cluster-agent-[A-Za-z0-9-]+)(?:\s+(?s:(.*)))?$`)
@@ -522,6 +523,12 @@ func (e *axExecutor) createLazyAgentTask(ctx context.Context, atespace, targetTa
 	}
 	if gw := strings.TrimSpace(e.cfg.AXAgentGatewayName); gw != "" {
 		spec.Gateway = &axv1alpha1.GatewayRef{Name: gw}
+		stamped := make(map[string]string, len(labels)+1)
+		for k, v := range labels {
+			stamped[k] = v
+		}
+		stamped[axexec.LabelGatewayHash] = axexec.GatewaySpecHash(e.buildAgentGateway(atespace).GetSpec())
+		labels = stamped
 	}
 	return e.client.CreateOrGetTask(ctx, atespace, targetTask, labels, spec)
 }

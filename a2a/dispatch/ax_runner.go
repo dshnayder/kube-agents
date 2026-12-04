@@ -361,6 +361,12 @@ func (r *AXProfileRunner) createEphemeralTask(ctx context.Context, atespace, axT
 	}
 	if gw := strings.TrimSpace(r.cfg.AgentGatewayName); gw != "" {
 		spec.Gateway = &axv1alpha1.GatewayRef{Name: gw}
+		stamped := make(map[string]string, len(labels)+1)
+		for k, v := range labels {
+			stamped[k] = v
+		}
+		stamped[axexec.LabelGatewayHash] = axexec.GatewaySpecHash(r.buildAgentGateway(atespace).GetSpec())
+		labels = stamped
 	}
 	return r.client.CreateOrGetTask(ctx, atespace, axTaskName, labels, spec)
 }

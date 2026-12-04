@@ -59,6 +59,9 @@ const (
 	LabelBaseTask = "kube-agents.gke.io/base-task"
 	// LabelSessionHash records the short SHA-256 hash of the session ID.
 	LabelSessionHash = "kube-agents.gke.io/session-hash"
+	// LabelGatewayHash records the deterministic SHA-256 hash of the bound AX
+	// Gateway specification at task creation time.
+	LabelGatewayHash = "kube-agents.gke.io/gateway-hash"
 
 	defaultResumeInitialBackoff   = 200 * time.Millisecond
 	defaultResumeMaxBackoff       = 2 * time.Second

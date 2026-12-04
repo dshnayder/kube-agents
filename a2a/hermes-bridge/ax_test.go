@@ -1824,8 +1824,13 @@ func TestAX_ClusterAgentPrefixOverridesSessionAndEphemeralMode(t *testing.T) {
 			if len(created) != 1 || created[0].GetMetadata().GetName() != "cluster-agent-007" {
 				t.Fatalf("createdTasks = %+v, want single cluster-agent-007", created)
 			}
-			if len(created[0].GetMetadata().GetLabels()) != 0 {
-				t.Errorf("cluster-agent-007 must not have bridge-managed labels: %+v", created[0].GetMetadata().GetLabels())
+			gotLabels := created[0].GetMetadata().GetLabels()
+			if gotLabels[axLabelManagedBy] != "" || gotLabels[axLabelTaskMode] != "" ||
+				gotLabels[axLabelBaseTask] != "" || gotLabels[axLabelSessionHash] != "" {
+				t.Errorf("cluster-agent-007 must not have bridge-managed labels: %+v", gotLabels)
+			}
+			if gotLabels[axLabelGatewayHash] == "" {
+				t.Errorf("cluster-agent-007 should record %s label: %+v", axLabelGatewayHash, gotLabels)
 			}
 			if susp != 1 {
 				t.Errorf("cluster-agent-007 suspendCalls = %d, want 1", susp)

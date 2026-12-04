@@ -530,6 +530,7 @@ type PlatformAgentReconciler struct {
 	client.Client
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
+	AXTaskClient    AXTaskClient
 
 	// prunedUsageStatus records, per CR, when the served CRD was last seen to
 	// drop status.usage on a write: the operator is running ahead of its CRD.
@@ -1261,7 +1262,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the dispatcher step's verdict (syncDispatcherJobMode). A pass that did
 	// not reach it leaves it as it was.
 	busCredsMapVersion := ""
-	var dispatcherJobMode, dispatcherCeiling, inferenceKeysServed *metav1.Condition
+	var dispatcherJobMode, dispatcherCeiling, inferenceKeysServed, axGatewayDrifted *metav1.Condition
 	exitWrite := func(condition string, err error) {
 		if err == nil {
 			return
@@ -1286,6 +1287,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
 		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
+		exitWrite(axGatewayDriftedCondition, r.syncAXGatewayDrifted(ctx, instance, axGatewayDrifted))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
 		exitWrite(dispatcherJobModeCondition, r.syncDispatcherJobMode(ctx, instance, dispatcherJobMode))
@@ -1657,6 +1659,18 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return
 		}
 		if d := inferenceKeys.requeue; d > 0 && (result.RequeueAfter == 0 || result.RequeueAfter > d) {
+			result.RequeueAfter = d
+		}
+	}()
+	// 12a-ax. Detect AX Gateway drift on bound tasks and drain-and-recreate
+	// idle tasks without interrupting active turns.
+	axDrift := r.reconcileAXMode(ctx, renderAgent)
+	axGatewayDrifted = axDrift.condition
+	defer func() {
+		if retErr != nil || result.Requeue {
+			return
+		}
+		if d := axDrift.requeue; d > 0 && (result.RequeueAfter == 0 || result.RequeueAfter > d) {
 			result.RequeueAfter = d
 		}
 	}()

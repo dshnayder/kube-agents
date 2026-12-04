@@ -420,6 +420,7 @@ func (s *AXSessionSpawner) createSessionTask(ctx context.Context, atespace, axTa
 	}
 	if gw := strings.TrimSpace(s.cfg.AgentGatewayName); gw != "" {
 		spec.Gateway = &axv1alpha1.GatewayRef{Name: gw}
+		labels[axexec.LabelGatewayHash] = axexec.GatewaySpecHash(s.buildAgentGateway(atespace).GetSpec())
 	}
 	return s.client.CreateOrGetTask(ctx, atespace, axTaskName, labels, spec)
 }

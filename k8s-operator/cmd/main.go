@@ -389,6 +389,7 @@ func main() {
 		RBAC:                     rbacChecker,
 		Recorder:                 mgr.GetEventRecorderFor(controller.PlatformAgentControllerName),
 		Scheme:                   mgr.GetScheme(),
+		AXTaskClient:             controller.NewDefaultAXTaskClient(),
 		APIServerIP:              apiHost,
 		APIServerCIDROverride:    apiServerCIDR,
 		DNSClusterIPOverride:     dnsClusterIP,
