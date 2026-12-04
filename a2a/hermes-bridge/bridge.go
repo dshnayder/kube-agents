@@ -267,12 +267,14 @@ type Config struct {
 	// always checked and its refusal is always honoured; there is no
 	// configuration in which this bridge runs work a verifier refused.
 	CapabilityOptional bool
-	// AXServerAddr, AXAtespace, AXDefaultTask, AXAgentGatewayName,
-	// AXAgentImage, AXTaskCPU and AXTaskMemory configure ExecutorAX against
-	// stock ax-server.
+	// AXServerAddr, AXAtespace, AXDefaultTask, AXTaskMode, AXSessionTTL,
+	// AXAgentGatewayName, AXAgentImage, AXTaskCPU, and AXTaskMemory configure
+	// ExecutorAX against ax-server.
 	AXServerAddr       string
 	AXAtespace         string
 	AXDefaultTask      string
+	AXTaskMode         string
+	AXSessionTTL       time.Duration
 	AXGatewayName      string
 	AXAgentGatewayName string
 	AXAgentImage       string
@@ -333,6 +335,12 @@ func (c *Config) defaults() {
 	}
 	if c.AXDefaultTask == "" {
 		c.AXDefaultTask = DefaultAXTaskName
+	}
+	if c.AXTaskMode == "" {
+		c.AXTaskMode = DefaultAXTaskMode
+	}
+	if c.AXSessionTTL == 0 {
+		c.AXSessionTTL = DefaultAXSessionTTL
 	}
 	if c.AXAgentGatewayName == "" {
 		if c.AXGatewayName != "" {

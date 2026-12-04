@@ -39,6 +39,8 @@ const (
 	axAgentGatewayNameEnvVar = "AX_AGENT_GATEWAY_NAME"
 	axTaskCPUEnvVar          = "AX_TASK_CPU"
 	axTaskMemoryEnvVar       = "AX_TASK_MEMORY"
+	axTaskModeEnvVar         = "AX_TASK_MODE"
+	axSessionTTLEnvVar       = "AX_SESSION_TTL"
 
 	defaultAXServerAddr     = "ax-server.ax-system.svc.cluster.local:8080"
 	defaultAtenetRouterAddr = "atenet-router.ate-system.svc.cluster.local:443"
@@ -99,6 +101,8 @@ const (
 	axDefaultAgentGatewayName  = "kube-agents-agent-gw"
 	axDefaultTaskCPU           = "500m"
 	axDefaultTaskMemory        = "1Gi"
+	axDefaultTaskMode          = "session"
+	axDefaultSessionTTL        = "24h"
 	axBridgeConcurrencyValue   = "2"
 	axBridgeDefaultAPIModel    = "model-default"
 )
@@ -140,6 +144,20 @@ func axTaskMemory() string {
 		return v
 	}
 	return axDefaultTaskMemory
+}
+
+func axTaskMode() string {
+	if v := strings.TrimSpace(os.Getenv(axTaskModeEnvVar)); v != "" {
+		return v
+	}
+	return axDefaultTaskMode
+}
+
+func axSessionTTL() string {
+	if v := strings.TrimSpace(os.Getenv(axSessionTTLEnvVar)); v != "" {
+		return v
+	}
+	return axDefaultSessionTTL
 }
 
 func resolveAXAgentImage(agentImage string) string {
@@ -260,6 +278,8 @@ func buildAXGatewayBridgeContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 		{Name: atenetRouterAddrEnvVar, Value: atenetRouterAddr()},
 		{Name: "AX_ATESPACE", Value: axDefaultAtespace},
 		{Name: "AX_DEFAULT_TASK", Value: agent.Name},
+		{Name: axTaskModeEnvVar, Value: axTaskMode()},
+		{Name: axSessionTTLEnvVar, Value: axSessionTTL()},
 		{Name: "PLATFORM_AGENT_NAME", Value: agent.Name},
 		{Name: axAgentGatewayNameEnvVar, Value: axAgentGatewayName()},
 		{Name: axAgentImageEnvVar, Value: resolveAXAgentImage(agentImage)},

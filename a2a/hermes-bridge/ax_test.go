@@ -19,6 +19,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +37,8 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -50,10 +54,13 @@ type fakeAXServer struct {
 	resumeFailures  int
 	resumeCalls     map[string]int
 	suspendCalls    map[string]int
+	deleteCalls     map[string]int
+	listPageCap     int
 	createdTasks    []*axv1alpha1.Task
 	createdGateways []*axv1alpha1.Gateway
 	updatedGateways []*axv1alpha1.Gateway
 	suspendNotified chan string
+	deleteNotified  chan string
 }
 
 func newFakeAXServer() *fakeAXServer {
@@ -62,7 +69,9 @@ func newFakeAXServer() *fakeAXServer {
 		gateways:        make(map[string]*axv1alpha1.Gateway),
 		resumeCalls:     make(map[string]int),
 		suspendCalls:    make(map[string]int),
+		deleteCalls:     make(map[string]int),
 		suspendNotified: make(chan string, 32),
+		deleteNotified:  make(chan string, 32),
 	}
 }
 
@@ -128,6 +137,15 @@ func (s *fakeAXServer) CreateTask(_ context.Context, req *axv1alpha1.CreateTaskR
 		return nil, status.Errorf(codes.AlreadyExists, "task %s already exists", key)
 	}
 	stored := proto.Clone(in).(*axv1alpha1.Task)
+	if stored.Metadata != nil {
+		now := timestamppb.Now()
+		if stored.Metadata.CreateTime == nil {
+			stored.Metadata.CreateTime = now
+		}
+		if stored.Metadata.UpdateTime == nil {
+			stored.Metadata.UpdateTime = now
+		}
+	}
 	if stored.Status == nil {
 		stored.Status = &axv1alpha1.TaskStatus{}
 	}
@@ -136,6 +154,66 @@ func (s *fakeAXServer) CreateTask(_ context.Context, req *axv1alpha1.CreateTaskR
 	s.tasks[key] = stored
 	s.createdTasks = append(s.createdTasks, proto.Clone(stored).(*axv1alpha1.Task))
 	return proto.Clone(stored).(*axv1alpha1.Task), nil
+}
+
+func (s *fakeAXServer) ListTasks(_ context.Context, req *axv1alpha1.ListTasksRequest) (*axv1alpha1.ListTasksResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var keys []string
+	prefix := req.GetAtespace() + "/"
+	for key := range s.tasks {
+		if strings.HasPrefix(key, prefix) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+
+	start := 0
+	if tok := req.GetPageToken(); tok != "" {
+		idx, err := strconv.Atoi(tok)
+		if err != nil || idx < 0 || idx > len(keys) {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid page_token %q", tok)
+		}
+		start = idx
+	}
+	limit := int(req.GetPageSize())
+	if limit <= 0 {
+		limit = 50
+	}
+	if s.listPageCap > 0 && limit > s.listPageCap {
+		limit = s.listPageCap
+	}
+	end := min(start+limit, len(keys))
+	out := make([]*axv1alpha1.Task, 0, end-start)
+	for _, k := range keys[start:end] {
+		out = append(out, proto.Clone(s.tasks[k]).(*axv1alpha1.Task))
+	}
+	nextToken := ""
+	if end < len(keys) {
+		nextToken = strconv.Itoa(end)
+	}
+	return &axv1alpha1.ListTasksResponse{
+		Tasks:         out,
+		NextPageToken: nextToken,
+	}, nil
+}
+
+func (s *fakeAXServer) DeleteTask(_ context.Context, req *axv1alpha1.DeleteTaskRequest) (*emptypb.Empty, error) {
+	s.mu.Lock()
+	key := req.GetAtespace() + "/" + req.GetName()
+	if _, ok := s.tasks[key]; !ok {
+		s.mu.Unlock()
+		return nil, status.Errorf(codes.NotFound, "task %s not found", key)
+	}
+	delete(s.tasks, key)
+	s.deleteCalls[key]++
+	s.mu.Unlock()
+
+	select {
+	case s.deleteNotified <- key:
+	default:
+	}
+	return &emptypb.Empty{}, nil
 }
 
 func (s *fakeAXServer) ResumeTask(_ context.Context, req *axv1alpha1.ResumeTaskRequest) (*axv1alpha1.Task, error) {
@@ -616,6 +694,11 @@ func startTestAXAndRouter(t *testing.T, mtls *testMTLSBundle) (*fakeAXServer, st
 
 func newTestAXExec(t *testing.T, axAddr, routerAddr string, mtls *testMTLSBundle) *axExecutor {
 	t.Helper()
+	return newTestAXExecWithConfig(t, axAddr, routerAddr, mtls, nil)
+}
+
+func newTestAXExecWithConfig(t *testing.T, axAddr, routerAddr string, mtls *testMTLSBundle, mutate func(*Config)) *axExecutor {
+	t.Helper()
 	cfg := Config{
 		Executor:           ExecutorAX,
 		APIModel:           "model-default",
@@ -639,6 +722,9 @@ func newTestAXExec(t *testing.T, axAddr, routerAddr string, mtls *testMTLSBundle
 		cfg.AtenetCAFile = mtls.caFile
 		cfg.AtenetCertFile = mtls.clientFile
 		cfg.AtenetServerName = mtls.serverDNS
+	}
+	if mutate != nil {
+		mutate(&cfg)
 	}
 	exec, err := newAXExecutor(cfg)
 	if err != nil {
@@ -1303,4 +1389,461 @@ func taskResultText(task *lib.Task) string {
 		}
 	}
 	return strings.Join(parts, "")
+}
+
+func TestAX_RejectsUnknownTaskMode(t *testing.T) {
+	_, axAddr, _, routerAddr := startTestAXAndRouter(t, nil)
+	_, err := newAXExecutor(Config{
+		Executor:         ExecutorAX,
+		AXServerAddr:     axAddr,
+		AtenetRouterAddr: routerAddr,
+		AtenetInsecure:   true,
+		AXTaskMode:       "invalid-mode",
+	})
+	if err == nil || !strings.Contains(err.Error(), "AXTaskMode") {
+		t.Fatalf("newAXExecutor(invalid-mode) err = %v, want unknown AXTaskMode error", err)
+	}
+}
+
+func TestAX_SessionModeIsolatesSessionsAndReusesTask(t *testing.T) {
+	fakeAX, axAddr, fakeProc, routerAddr := startTestAXAndRouter(t, nil)
+	exec := newTestAXExecWithConfig(t, axAddr, routerAddr, nil, func(cfg *Config) {
+		cfg.AXTaskMode = AXTaskModeSession
+		cfg.AXSessionTTL = time.Hour
+	})
+
+	const (
+		sess1 = "conv-alpha-123"
+		sess2 = "conv-beta-456"
+	)
+	task1 := sessionTaskName("platform-agent", sess1)
+	task2 := sessionTaskName("platform-agent", sess2)
+	if task1 == task2 {
+		t.Fatalf("expected distinct session task names, got %q", task1)
+	}
+	if !strings.HasPrefix(task1, "platform-agent-s-") || !strings.HasPrefix(task2, "platform-agent-s-") {
+		t.Fatalf("unexpected session task names: %q, %q", task1, task2)
+	}
+	if len(task1) > 63 || len(task2) > 63 {
+		t.Fatalf("session task name exceeds 63 chars: %d, %d", len(task1), len(task2))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		ans, err := exec.RunTurn(context.Background(), sess1, "turn 1 alpha")
+		if err != nil {
+			errs <- err
+			return
+		}
+		if ans != "answer: turn 1 alpha" {
+			errs <- fmt.Errorf("sess1 answer = %q", ans)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		ans, err := exec.RunTurn(context.Background(), sess2, "turn 1 beta")
+		if err != nil {
+			errs <- err
+			return
+		}
+		if ans != "answer: turn 1 beta" {
+			errs <- fmt.Errorf("sess2 answer = %q", ans)
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent session turn failed: %v", err)
+	}
+
+	fakeAX.mu.Lock()
+	if len(fakeAX.createdTasks) != 2 {
+		t.Fatalf("createdTasks = %d, want 2", len(fakeAX.createdTasks))
+	}
+	createdByName := map[string]*axv1alpha1.Task{}
+	for _, ct := range fakeAX.createdTasks {
+		createdByName[ct.GetMetadata().GetName()] = ct
+	}
+	t1 := createdByName[task1]
+	t2 := createdByName[task2]
+	susp1 := fakeAX.suspendCalls["default/"+task1]
+	susp2 := fakeAX.suspendCalls["default/"+task2]
+	fakeAX.mu.Unlock()
+
+	if t1 == nil || t2 == nil {
+		t.Fatalf("missing created session tasks: got %v", createdByName)
+	}
+	if !proto.Equal(t1.GetSpec().GetProfile(), t2.GetSpec().GetProfile()) {
+		t.Errorf("session tasks must share identical Profile: %+v vs %+v", t1.GetSpec().GetProfile(), t2.GetSpec().GetProfile())
+	}
+	if t1.GetSpec().GetSessionId() != sess1 || t2.GetSpec().GetSessionId() != sess2 {
+		t.Errorf("Spec.SessionId = (%q, %q), want (%q, %q)", t1.GetSpec().GetSessionId(), t2.GetSpec().GetSessionId(), sess1, sess2)
+	}
+	for _, tc := range []struct {
+		task      *axv1alpha1.Task
+		sessionID string
+	}{
+		{t1, sess1},
+		{t2, sess2},
+	} {
+		labels := tc.task.GetMetadata().GetLabels()
+		if labels[axLabelManagedBy] != axLabelManagedByValue ||
+			labels[axLabelTaskMode] != AXTaskModeSession ||
+			labels[axLabelBaseTask] != "platform-agent" ||
+			labels[axLabelSessionHash] != sessionHash(tc.sessionID) {
+			t.Errorf("unexpected labels on %s: %+v", tc.task.GetMetadata().GetName(), labels)
+		}
+	}
+	if susp1 != 1 || susp2 != 1 {
+		t.Errorf("suspendCalls = (%d, %d), want (1, 1)", susp1, susp2)
+	}
+
+	// Turn 2 on sess1 must reuse task1 without recreating it.
+	ans, err := exec.RunTurn(context.Background(), sess1, "turn 2 alpha")
+	if err != nil {
+		t.Fatalf("RunTurn(turn 2): %v", err)
+	}
+	if ans != "answer: turn 2 alpha" {
+		t.Fatalf("turn 2 answer = %q, want %q", ans, "answer: turn 2 alpha")
+	}
+
+	fakeAX.mu.Lock()
+	createdCount := len(fakeAX.createdTasks)
+	resume1 := fakeAX.resumeCalls["default/"+task1]
+	susp1After := fakeAX.suspendCalls["default/"+task1]
+	fakeAX.mu.Unlock()
+	if createdCount != 2 {
+		t.Errorf("createdTasks after turn 2 = %d, want 2 (reused existing task)", createdCount)
+	}
+	if resume1 != 2 || susp1After != 2 {
+		t.Errorf("task1 resume/suspend = (%d, %d), want (2, 2)", resume1, susp1After)
+	}
+
+	fakeProc.mu.Lock()
+	defer fakeProc.mu.Unlock()
+	if len(fakeProc.calls) != 3 {
+		t.Fatalf("process calls = %d, want 3", len(fakeProc.calls))
+	}
+	if fakeProc.calls[2].targetActor != "default/"+task1 {
+		t.Errorf("turn 2 targetActor = %q, want default/%s", fakeProc.calls[2].targetActor, task1)
+	}
+}
+
+func TestAX_SessionModeReapsExpiredAndProtectsSharedAndActive(t *testing.T) {
+	fakeAX, axAddr, _, routerAddr := startTestAXAndRouter(t, nil)
+	fakeAX.listPageCap = 2 // Exercise ListTasks pagination across multiple pages.
+
+	baseNow := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	currentNow := baseNow
+	var nowMu sync.Mutex
+
+	exec := newTestAXExecWithConfig(t, axAddr, routerAddr, nil, func(cfg *Config) {
+		cfg.AXTaskMode = AXTaskModeSession
+		cfg.AXSessionTTL = time.Hour
+	})
+	exec.nowFunc = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return currentNow
+	}
+
+	expiredSess := "sess-expired"
+	freshSess := "sess-fresh"
+	recentCondSess := "sess-recent-cond"
+	activeSess := "sess-active"
+	manualSess := "sess-manual-delete"
+
+	expiredName := sessionTaskName("platform-agent", expiredSess)
+	freshName := sessionTaskName("platform-agent", freshSess)
+	recentCondName := sessionTaskName("platform-agent", recentCondSess)
+	activeName := sessionTaskName("platform-agent", activeSess)
+	manualName := sessionTaskName("platform-agent", manualSess)
+	orphanEphName := "platform-agent-t-abcdef123456"
+
+	oldTime := timestamppb.New(baseNow.Add(-2 * time.Hour))
+	recentTime := timestamppb.New(baseNow.Add(-10 * time.Minute))
+
+	fakeAX.mu.Lock()
+	fakeAX.tasks["default/platform-agent"] = &axv1alpha1.Task{
+		Metadata: &axv1alpha1.ObjectMeta{
+			Atespace:   "default",
+			Name:       "platform-agent",
+			CreateTime: oldTime,
+			UpdateTime: oldTime,
+		},
+		Status: &axv1alpha1.TaskStatus{State: axv1alpha1.TaskState_TASK_STATE_SUSPENDED},
+	}
+	fakeAX.tasks["default/cluster-agent-001"] = &axv1alpha1.Task{
+		Metadata: &axv1alpha1.ObjectMeta{
+			Atespace:   "default",
+			Name:       "cluster-agent-001",
+			CreateTime: oldTime,
+			UpdateTime: oldTime,
+		},
+		Status: &axv1alpha1.TaskStatus{State: axv1alpha1.TaskState_TASK_STATE_SUSPENDED},
+	}
+	fakeAX.tasks["default/"+expiredName] = &axv1alpha1.Task{
+		Metadata: &axv1alpha1.ObjectMeta{
+			Atespace:   "default",
+			Name:       expiredName,
+			CreateTime: oldTime,
+			UpdateTime: oldTime,
+			Labels: map[string]string{
+				axLabelManagedBy:   axLabelManagedByValue,
+				axLabelTaskMode:    AXTaskModeSession,
+				axLabelBaseTask:    "platform-agent",
+				axLabelSessionHash: sessionHash(expiredSess),
+			},
+		},
+		Status: &axv1alpha1.TaskStatus{State: axv1alpha1.TaskState_TASK_STATE_SUSPENDED},
+	}
+	fakeAX.tasks["default/"+freshName] = &axv1alpha1.Task{
+		Metadata: &axv1alpha1.ObjectMeta{
+			Atespace:   "default",
+			Name:       freshName,
+			CreateTime: recentTime,
+			UpdateTime: recentTime,
+			Labels: map[string]string{
+				axLabelManagedBy:   axLabelManagedByValue,
+				axLabelTaskMode:    AXTaskModeSession,
+				axLabelBaseTask:    "platform-agent",
+				axLabelSessionHash: sessionHash(freshSess),
+			},
+		},
+		Status: &axv1alpha1.TaskStatus{State: axv1alpha1.TaskState_TASK_STATE_SUSPENDED},
+	}
+	fakeAX.tasks["default/"+recentCondName] = &axv1alpha1.Task{
+		Metadata: &axv1alpha1.ObjectMeta{
+			Atespace:   "default",
+			Name:       recentCondName,
+			CreateTime: oldTime,
+			UpdateTime: oldTime,
+			Labels: map[string]string{
+				axLabelManagedBy:   axLabelManagedByValue,
+				axLabelTaskMode:    AXTaskModeSession,
+				axLabelBaseTask:    "platform-agent",
+				axLabelSessionHash: sessionHash(recentCondSess),
+			},
+		},
+		Status: &axv1alpha1.TaskStatus{
+			State: axv1alpha1.TaskState_TASK_STATE_SUSPENDED,
+			Conditions: []*axv1alpha1.Condition{
+				{
+					Type:       axv1alpha1.ConditionReady,
+					Status:     "False",
+					Reason:     "Suspended",
+					UpdateTime: recentTime,
+				},
+			},
+		},
+	}
+	fakeAX.tasks["default/"+activeName] = &axv1alpha1.Task{
+		Metadata: &axv1alpha1.ObjectMeta{
+			Atespace:   "default",
+			Name:       activeName,
+			CreateTime: oldTime,
+			UpdateTime: oldTime,
+			Labels: map[string]string{
+				axLabelManagedBy:   axLabelManagedByValue,
+				axLabelTaskMode:    AXTaskModeSession,
+				axLabelBaseTask:    "platform-agent",
+				axLabelSessionHash: sessionHash(activeSess),
+			},
+		},
+		Status: &axv1alpha1.TaskStatus{State: axv1alpha1.TaskState_TASK_STATE_SUSPENDED},
+	}
+	fakeAX.tasks["default/"+manualName] = &axv1alpha1.Task{
+		Metadata: &axv1alpha1.ObjectMeta{
+			Atespace:   "default",
+			Name:       manualName,
+			CreateTime: recentTime,
+			UpdateTime: recentTime,
+			Labels: map[string]string{
+				axLabelManagedBy:   axLabelManagedByValue,
+				axLabelTaskMode:    AXTaskModeSession,
+				axLabelBaseTask:    "platform-agent",
+				axLabelSessionHash: sessionHash(manualSess),
+			},
+		},
+		Status: &axv1alpha1.TaskStatus{State: axv1alpha1.TaskState_TASK_STATE_SUSPENDED},
+	}
+	fakeAX.tasks["default/"+orphanEphName] = &axv1alpha1.Task{
+		Metadata: &axv1alpha1.ObjectMeta{
+			Atespace:   "default",
+			Name:       orphanEphName,
+			CreateTime: oldTime,
+			UpdateTime: oldTime,
+			Labels: map[string]string{
+				axLabelManagedBy: axLabelManagedByValue,
+				axLabelTaskMode:  AXTaskModeEphemeral,
+				axLabelBaseTask:  "platform-agent",
+			},
+		},
+		Status: &axv1alpha1.TaskStatus{State: axv1alpha1.TaskState_TASK_STATE_RUNNING},
+	}
+	fakeAX.mu.Unlock()
+
+	// Mark activeName as having an in-flight turn.
+	exec.lifecycleMu.Lock()
+	exec.activeTurns["default/"+activeName] = 1
+	exec.lifecycleMu.Unlock()
+
+	exec.reapExpiredTasks(context.Background())
+
+	fakeAX.mu.Lock()
+	_, expiredExists := fakeAX.tasks["default/"+expiredName]
+	_, orphanExists := fakeAX.tasks["default/"+orphanEphName]
+	_, freshExists := fakeAX.tasks["default/"+freshName]
+	_, recentCondExists := fakeAX.tasks["default/"+recentCondName]
+	_, activeExists := fakeAX.tasks["default/"+activeName]
+	_, sharedExists := fakeAX.tasks["default/platform-agent"]
+	_, clusterExists := fakeAX.tasks["default/cluster-agent-001"]
+	fakeAX.mu.Unlock()
+
+	if expiredExists {
+		t.Errorf("expired session task %s should have been reaped", expiredName)
+	}
+	if orphanExists {
+		t.Errorf("expired orphan ephemeral task %s should have been reaped", orphanEphName)
+	}
+	if !freshExists {
+		t.Errorf("fresh session task %s must not be reaped", freshName)
+	}
+	if !recentCondExists {
+		t.Errorf("recently suspended session task %s must not be reaped", recentCondName)
+	}
+	if !activeExists {
+		t.Errorf("active session task %s must not be reaped", activeName)
+	}
+	if !sharedExists {
+		t.Errorf("shared platform-agent task must never be reaped")
+	}
+	if !clusterExists {
+		t.Errorf("cluster-agent-001 task must never be reaped")
+	}
+
+	// Explicit DeleteSessionTask deletes existing task and ignores NotFound.
+	if err := exec.DeleteSessionTask(context.Background(), manualSess); err != nil {
+		t.Fatalf("DeleteSessionTask(existing): %v", err)
+	}
+	if err := exec.DeleteSessionTask(context.Background(), manualSess); err != nil {
+		t.Fatalf("DeleteSessionTask(NotFound): %v", err)
+	}
+	fakeAX.mu.Lock()
+	_, manualExists := fakeAX.tasks["default/"+manualName]
+	fakeAX.mu.Unlock()
+	if manualExists {
+		t.Errorf("session task %s should have been deleted by DeleteSessionTask", manualName)
+	}
+}
+
+func TestAX_EphemeralModeCreatesAndDeletesPerTurn(t *testing.T) {
+	fakeAX, axAddr, _, routerAddr := startTestAXAndRouter(t, nil)
+	exec := newTestAXExecWithConfig(t, axAddr, routerAddr, nil, func(cfg *Config) {
+		cfg.AXTaskMode = AXTaskModeEphemeral
+		cfg.AXSessionTTL = time.Hour
+	})
+
+	ans1, err := exec.RunTurn(context.Background(), "eph-sess", "first turn")
+	if err != nil {
+		t.Fatalf("RunTurn(1): %v", err)
+	}
+	if ans1 != "answer: first turn" {
+		t.Fatalf("ans1 = %q, want %q", ans1, "answer: first turn")
+	}
+
+	ans2, err := exec.RunTurn(context.Background(), "eph-sess", "second turn")
+	if err != nil {
+		t.Fatalf("RunTurn(2): %v", err)
+	}
+	if ans2 != "answer: second turn" {
+		t.Fatalf("ans2 = %q, want %q", ans2, "answer: second turn")
+	}
+
+	fakeAX.mu.Lock()
+	defer fakeAX.mu.Unlock()
+	if len(fakeAX.createdTasks) != 2 {
+		t.Fatalf("createdTasks = %d, want 2", len(fakeAX.createdTasks))
+	}
+	name1 := fakeAX.createdTasks[0].GetMetadata().GetName()
+	name2 := fakeAX.createdTasks[1].GetMetadata().GetName()
+	if name1 == name2 {
+		t.Fatalf("expected distinct ephemeral task names, got %q", name1)
+	}
+	if !strings.HasPrefix(name1, "platform-agent-t-") || !strings.HasPrefix(name2, "platform-agent-t-") {
+		t.Fatalf("unexpected ephemeral task names: %q, %q", name1, name2)
+	}
+	for _, ct := range fakeAX.createdTasks {
+		labels := ct.GetMetadata().GetLabels()
+		if labels[axLabelManagedBy] != axLabelManagedByValue ||
+			labels[axLabelTaskMode] != AXTaskModeEphemeral ||
+			labels[axLabelBaseTask] != "platform-agent" {
+			t.Errorf("unexpected ephemeral labels on %s: %+v", ct.GetMetadata().GetName(), labels)
+		}
+		if ct.GetSpec().GetSessionId() != "eph-sess" {
+			t.Errorf("ephemeral Spec.SessionId = %q, want eph-sess", ct.GetSpec().GetSessionId())
+		}
+	}
+	if len(fakeAX.suspendCalls) != 0 {
+		t.Errorf("suspendCalls = %v, want empty in ephemeral mode", fakeAX.suspendCalls)
+	}
+	if fakeAX.deleteCalls["default/"+name1] != 1 || fakeAX.deleteCalls["default/"+name2] != 1 {
+		t.Errorf("deleteCalls = %v, want 1 each for %s and %s", fakeAX.deleteCalls, name1, name2)
+	}
+	if len(fakeAX.tasks) != 0 {
+		t.Errorf("remaining tasks = %d, want 0", len(fakeAX.tasks))
+	}
+}
+
+func TestAX_ClusterAgentPrefixOverridesSessionAndEphemeralMode(t *testing.T) {
+	for _, mode := range []string{AXTaskModeSession, AXTaskModeEphemeral} {
+		t.Run(mode, func(t *testing.T) {
+			fakeAX, axAddr, fakeProc, routerAddr := startTestAXAndRouter(t, nil)
+			exec := newTestAXExecWithConfig(t, axAddr, routerAddr, nil, func(cfg *Config) {
+				cfg.AXTaskMode = mode
+				cfg.AXSessionTTL = time.Hour
+			})
+
+			ans, err := exec.RunTurn(context.Background(), "sess-override", "@cluster-agent-007 check pods")
+			if err != nil {
+				t.Fatalf("RunTurn(%s): %v", mode, err)
+			}
+			if ans != "answer: check pods" {
+				t.Fatalf("ans = %q, want %q", ans, "answer: check pods")
+			}
+
+			fakeAX.mu.Lock()
+			created := fakeAX.createdTasks
+			susp := fakeAX.suspendCalls["default/cluster-agent-007"]
+			del := fakeAX.deleteCalls["default/cluster-agent-007"]
+			_, stillPresent := fakeAX.tasks["default/cluster-agent-007"]
+			fakeAX.mu.Unlock()
+
+			if len(created) != 1 || created[0].GetMetadata().GetName() != "cluster-agent-007" {
+				t.Fatalf("createdTasks = %+v, want single cluster-agent-007", created)
+			}
+			if len(created[0].GetMetadata().GetLabels()) != 0 {
+				t.Errorf("cluster-agent-007 must not have bridge-managed labels: %+v", created[0].GetMetadata().GetLabels())
+			}
+			if susp != 1 {
+				t.Errorf("cluster-agent-007 suspendCalls = %d, want 1", susp)
+			}
+			if del != 0 {
+				t.Errorf("cluster-agent-007 deleteCalls = %d, want 0", del)
+			}
+			if !stillPresent {
+				t.Errorf("cluster-agent-007 must remain after turn")
+			}
+
+			fakeProc.mu.Lock()
+			targetActor := fakeProc.calls[0].targetActor
+			fakeProc.mu.Unlock()
+			if targetActor != "default/cluster-agent-007" {
+				t.Errorf("targetActor = %q, want default/cluster-agent-007", targetActor)
+			}
+		})
+	}
 }

@@ -304,6 +304,8 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 		"ATENET_ROUTER_ADDR":        "atenet-router.ate-system.svc.cluster.local:443",
 		"AX_ATESPACE":               "default",
 		"AX_DEFAULT_TASK":           "platform-agent",
+		"AX_TASK_MODE":              "session",
+		"AX_SESSION_TTL":            "24h",
 		"PLATFORM_AGENT_NAME":       "platform-agent",
 		"AX_AGENT_GATEWAY_NAME":     "kube-agents-agent-gw",
 		"AX_AGENT_IMAGE":            "us-central1-docker.pkg.dev/demo/ate-images/ax-kube-agent@sha256:1111",
@@ -387,6 +389,31 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 		podCert.KeyType != "ECDSAP256" ||
 		podCert.CredentialBundlePath != "credential-bundle.pem" {
 		t.Errorf("podidentity PodCertificate = %+v", podCert)
+	}
+
+	// Verify operator env overrides for AX_TASK_MODE and AX_SESSION_TTL propagate to the bridge container.
+	t.Setenv("AX_TASK_MODE", "ephemeral")
+	t.Setenv("AX_SESSION_TTL", "2h")
+	overrideDep := buildA2AGatewayDeployment(agent)
+	var overrideBridge *corev1.Container
+	for i := range overrideDep.Spec.Template.Spec.Containers {
+		if overrideDep.Spec.Template.Spec.Containers[i].Name == a2aBridgeContainerName {
+			overrideBridge = &overrideDep.Spec.Template.Spec.Containers[i]
+			break
+		}
+	}
+	if overrideBridge == nil {
+		t.Fatalf("expected %s container in override Deployment", a2aBridgeContainerName)
+	}
+	overrideEnv := map[string]string{}
+	for _, e := range overrideBridge.Env {
+		overrideEnv[e.Name] = e.Value
+	}
+	if got := overrideEnv["AX_TASK_MODE"]; got != "ephemeral" {
+		t.Errorf("override bridge env AX_TASK_MODE = %q, want ephemeral", got)
+	}
+	if got := overrideEnv["AX_SESSION_TTL"]; got != "2h" {
+		t.Errorf("override bridge env AX_SESSION_TTL = %q, want 2h", got)
 	}
 }
 

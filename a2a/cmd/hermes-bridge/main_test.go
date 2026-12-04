@@ -453,6 +453,8 @@ func TestConfigFromEnvParsesAXExecutorWithoutAPIServerKey(t *testing.T) {
 	t.Setenv("AX_SERVER_ADDR", "ax-server.custom.svc:8080")
 	t.Setenv("AX_ATESPACE", "tenant-a")
 	t.Setenv("AX_DEFAULT_TASK", "platform-agent-custom")
+	t.Setenv("AX_TASK_MODE", hermesbridge.AXTaskModeSession)
+	t.Setenv("AX_SESSION_TTL", "12h")
 	t.Setenv("PLATFORM_AGENT_NAME", "platform-agent-custom")
 	t.Setenv("AX_AGENT_GATEWAY_NAME", "custom-agent-gw")
 	t.Setenv("AX_AGENT_IMAGE", "registry.example.com/ax-agent:v1")
@@ -485,6 +487,8 @@ func TestConfigFromEnvParsesAXExecutorWithoutAPIServerKey(t *testing.T) {
 	if cfg.AXServerAddr != "ax-server.custom.svc:8080" ||
 		cfg.AXAtespace != "tenant-a" ||
 		cfg.AXDefaultTask != "platform-agent-custom" ||
+		cfg.AXTaskMode != hermesbridge.AXTaskModeSession ||
+		cfg.AXSessionTTL != 12*time.Hour ||
 		cfg.PlatformAgentName != "platform-agent-custom" ||
 		cfg.PodNamespace != "kubeagents-system" ||
 		cfg.AXAgentGatewayName != "custom-agent-gw" ||
@@ -506,5 +510,62 @@ func TestConfigFromEnvParsesAXExecutorWithoutAPIServerKey(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "no API server key") {
 		t.Errorf("BRIDGE_EXECUTOR=ax logged missing API_SERVER_KEY warning: %s", logs.String())
+	}
+}
+
+func TestConfigFromEnvParsesAXTaskModeAndSessionTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		modeEnv  string
+		ttlEnv   string
+		wantMode string
+		wantTTL  time.Duration
+		wantLog  bool
+	}{
+		{
+			name:     "defaults when unset",
+			wantMode: hermesbridge.DefaultAXTaskMode,
+			wantTTL:  hermesbridge.DefaultAXSessionTTL,
+		},
+		{
+			name:     "session mode and custom duration",
+			modeEnv:  hermesbridge.AXTaskModeSession,
+			ttlEnv:   "6h30m",
+			wantMode: hermesbridge.AXTaskModeSession,
+			wantTTL:  6*time.Hour + 30*time.Minute,
+		},
+		{
+			name:     "ephemeral mode and invalid duration falls back to default",
+			modeEnv:  hermesbridge.AXTaskModeEphemeral,
+			ttlEnv:   "not-a-duration",
+			wantMode: hermesbridge.AXTaskModeEphemeral,
+			wantTTL:  hermesbridge.DefaultAXSessionTTL,
+			wantLog:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NATS_URL", unreachableNATSURL)
+			t.Setenv("POD_NAMESPACE", "kubeagents-system")
+			t.Setenv("BRIDGE_EXECUTOR", hermesbridge.ExecutorAX)
+			t.Setenv("AX_TASK_MODE", tc.modeEnv)
+			t.Setenv("AX_SESSION_TTL", tc.ttlEnv)
+
+			var logs bytes.Buffer
+			log := slog.New(slog.NewJSONHandler(&logs, nil))
+			cfg, err := configFromEnv(log)
+			if err != nil {
+				t.Fatalf("configFromEnv: %v", err)
+			}
+			if cfg.AXTaskMode != tc.wantMode {
+				t.Errorf("AXTaskMode = %q, want %q", cfg.AXTaskMode, tc.wantMode)
+			}
+			if cfg.AXSessionTTL != tc.wantTTL {
+				t.Errorf("AXSessionTTL = %v, want %v", cfg.AXSessionTTL, tc.wantTTL)
+			}
+			loggedErr := strings.Contains(logs.String(), `"key":"AX_SESSION_TTL"`)
+			if loggedErr != tc.wantLog {
+				t.Errorf("logged AX_SESSION_TTL error = %v, want %v; logs:\n%s", loggedErr, tc.wantLog, logs.String())
+			}
+		})
 	}
 }

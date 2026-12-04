@@ -298,6 +298,8 @@ func configFromEnv(log *slog.Logger) (hermesbridge.Config, error) {
 		AXServerAddr:          envOr("AX_SERVER_ADDR", hermesbridge.DefaultAXServerAddr),
 		AXAtespace:            envOr("AX_ATESPACE", hermesbridge.DefaultAXAtespace),
 		AXDefaultTask:         envOr("AX_DEFAULT_TASK", hermesbridge.DefaultAXTaskName),
+		AXTaskMode:            envOr("AX_TASK_MODE", hermesbridge.DefaultAXTaskMode),
+		AXSessionTTL:          envDuration(log, "AX_SESSION_TTL", hermesbridge.DefaultAXSessionTTL),
 		AXGatewayName:         envOr("AX_GATEWAY_NAME", hermesbridge.DefaultAXAgentGatewayName),
 		AXAgentGatewayName:    envOr("AX_AGENT_GATEWAY_NAME", os.Getenv("AX_GATEWAY_NAME")),
 		AXAgentImage:          os.Getenv("AX_AGENT_IMAGE"),
@@ -464,4 +466,17 @@ func envInt(log *slog.Logger, key string, def int) int {
 		return def
 	}
 	return n
+}
+
+func envDuration(log *slog.Logger, key string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		log.Error("bad duration env value; using default", "key", key, "value", v, "default", def.String())
+		return def
+	}
+	return d
 }
