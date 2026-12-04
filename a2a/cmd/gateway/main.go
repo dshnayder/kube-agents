@@ -20,10 +20,15 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/axexec"
+	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/gateway"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -309,14 +314,24 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 
-	gw, err := gateway.New(gateway.Options{
+	axSpawner, err := buildAXSessionSpawner(ctx, cfg, client, os.Getenv, log)
+	if err != nil {
+		log.Error("ax session spawner", "err", err)
+		return err
+	}
+	gwOpts := gateway.Options{
 		Client:  client,
 		Adapter: adapter,
 		Config:  cfg,
 		Logger:  log,
 		Backend: backend,
 		Metrics: metrics,
-	})
+	}
+	if axSpawner != nil {
+		defer func() { _ = axSpawner.Close() }()
+		gwOpts.Spawner = axSpawner
+	}
+	gw, err := gateway.New(gwOpts)
 	if err != nil {
 		log.Error("gateway", "err", err)
 		return err
@@ -694,4 +709,112 @@ func logSessionHarnessRefused(log *slog.Logger, cfg *gateway.Config) {
 	}
 	log.Error("A2A_SESSION_HARNESS names a harness this gateway doesn't spawn sessions for; session pods run the default harness (core-agent)",
 		"harness", cfg.SessionHarnessRefused)
+}
+
+const (
+	envSessionExecutor     = "A2A_SESSION_EXECUTOR"
+	envAXServerAddr        = "AX_SERVER_ADDR"
+	envAtenetRouterAddr    = "ATENET_ROUTER_ADDR"
+	envAtenetServerName    = "ATENET_SERVER_NAME"
+	envAtenetCertFile      = "ATENET_CERT_FILE"
+	envAtenetCAFile        = "ATENET_CA_FILE"
+	envAXAtespace          = "AX_ATESPACE"
+	envAXAgentImage        = "AX_AGENT_IMAGE"
+	envAXAgentGatewayName  = "AX_AGENT_GATEWAY_NAME"
+	envAXTaskCPU           = "AX_TASK_CPU"
+	envAXTaskMemory        = "AX_TASK_MEMORY"
+	envAXSessionTTL        = "AX_SESSION_TTL"
+	envAXInferenceCredURI  = "AX_INFERENCE_CREDENTIAL_URI"
+	envPlatformAgentName   = "PLATFORM_AGENT_NAME"
+	envGoogleGeminiBaseURL = "GOOGLE_GEMINI_BASE_URL"
+	envKubeProxyURL        = "KUBE_PROXY_URL"
+	envCredentialProxyURL  = "CREDENTIAL_PROXY_URL"
+)
+
+// buildAXSessionSpawner constructs an AXSessionSpawner when A2A_SESSION_EXECUTOR
+// is "ax". It returns nil when the executor is unset or "pods".
+func buildAXSessionSpawner(
+	ctx context.Context,
+	cfg *gateway.Config,
+	client *lib.Client,
+	getenv func(string) string,
+	log *slog.Logger,
+) (*gateway.AXSessionSpawner, error) {
+	mode := strings.TrimSpace(getenv(envSessionExecutor))
+	if mode == "" || strings.EqualFold(mode, gateway.SessionExecutorPods) {
+		return nil, nil
+	}
+	if !strings.EqualFold(mode, gateway.SessionExecutorAX) {
+		return nil, fmt.Errorf("unknown %s %q: want %q or %q", envSessionExecutor, mode, gateway.SessionExecutorPods, gateway.SessionExecutorAX)
+	}
+
+	axServer := strings.TrimSpace(getenv(envAXServerAddr))
+	if axServer == "" {
+		axServer = axexec.DefaultServerAddr
+	}
+	routerAddr := strings.TrimSpace(getenv(envAtenetRouterAddr))
+	if routerAddr == "" {
+		routerAddr = axexec.DefaultRouterAddr
+	}
+	routerServerName := strings.TrimSpace(getenv(envAtenetServerName))
+	if routerServerName == "" {
+		routerServerName = axexec.DefaultRouterServerName
+	}
+	certFile := strings.TrimSpace(getenv(envAtenetCertFile))
+	if certFile == "" {
+		certFile = axexec.DefaultCertFile
+	}
+	caFile := strings.TrimSpace(getenv(envAtenetCAFile))
+	if caFile == "" {
+		caFile = axexec.DefaultCAFile
+	}
+	var sessionTTL time.Duration
+	if rawTTL := strings.TrimSpace(getenv(envAXSessionTTL)); rawTTL != "" {
+		parsed, err := time.ParseDuration(rawTTL)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s %q: %w", envAXSessionTTL, rawTTL, err)
+		}
+		sessionTTL = parsed
+	}
+
+	axCfg := gateway.AXSessionSpawnerConfig{
+		AXServerAddr:           axServer,
+		RouterAddr:             routerAddr,
+		RouterServerName:       routerServerName,
+		CAFile:                 caFile,
+		CertFile:               certFile,
+		Atespace:               strings.TrimSpace(getenv(envAXAtespace)),
+		AgentImage:             strings.TrimSpace(getenv(envAXAgentImage)),
+		AgentGatewayName:       strings.TrimSpace(getenv(envAXAgentGatewayName)),
+		TaskCPU:                strings.TrimSpace(getenv(envAXTaskCPU)),
+		TaskMemory:             strings.TrimSpace(getenv(envAXTaskMemory)),
+		InferenceCredentialURI: strings.TrimSpace(getenv(envAXInferenceCredURI)),
+		PlatformAgentName:      strings.TrimSpace(getenv(envPlatformAgentName)),
+		PodNamespace:           cfg.Namespace,
+		GeminiBaseURL:          strings.TrimSpace(getenv(envGoogleGeminiBaseURL)),
+		KubeProxyURL:           strings.TrimSpace(getenv(envKubeProxyURL)),
+		CredentialProxyURL:     strings.TrimSpace(getenv(envCredentialProxyURL)),
+		SessionTTL:             sessionTTL,
+		TaskDeadline:           cfg.TaskDeadline,
+		Bus:                    client,
+		Logger:                 log,
+	}
+	if client != nil && client.Conn() != nil {
+		if js, jerr := jetstream.New(client.Conn()); jerr == nil {
+			if kv, kerr := js.KeyValue(ctx, axgrants.DefaultKVBucket); kerr == nil {
+				axCfg.RuntimeStateKV = kv
+			} else if log != nil {
+				log.Warn("failed to bind AX runtime-state KV bucket; continuing with in-memory history and without grant publishing",
+					"bucket", axgrants.DefaultKVBucket, "err", kerr)
+			}
+		}
+	}
+	spawner, err := gateway.NewAXSessionSpawner(axCfg)
+	if err != nil {
+		return nil, err
+	}
+	if log != nil {
+		log.Info("AX session executor enabled", "atespace", axCfg.Atespace, "axServer", axCfg.AXServerAddr)
+	}
+	return spawner, nil
 }

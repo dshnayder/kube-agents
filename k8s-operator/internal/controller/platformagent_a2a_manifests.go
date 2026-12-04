@@ -8206,6 +8206,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).
 	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	if effectiveAXEnabled(agent) {
+		configureAXGatewaySessionContainer(agent, &dep.Spec.Template.Spec.Containers[0])
 		dep.Spec.Template.Spec.Containers = append(dep.Spec.Template.Spec.Containers, buildAXGatewayBridgeContainer(agent))
 		dep.Spec.Template.Spec.Volumes = append(dep.Spec.Template.Spec.Volumes,
 			buildServiceDNSClusterTrustBundleVolume(),

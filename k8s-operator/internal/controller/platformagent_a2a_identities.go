@@ -818,6 +818,17 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 	// The inject door's report route, read beside the console's, on an eval
 	// install alone (nothing otherwise; a2aInjectNotifyGrants).
 	id.subscribe = append(id.subscribe, a2aInjectNotifyGrants()...)
+	if effectiveAXEnabled(agent) {
+		id.publish = append(id.publish,
+			"a2a.tasks.*.*.events",
+			"$KV."+a2aRuntimeStateBucket+".ax-grant.>",
+			"$KV."+a2aRuntimeStateBucket+".ax-history.>",
+			a2aJSStreamInfoPrefix+a2aKVStreamPrefix+a2aRuntimeStateBucket,
+			"$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-history.>",
+			"$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-grant.>",
+		)
+		id.subscribe = append(id.subscribe, "a2a.tasks.*.*.in")
+	}
 	return id
 }
 

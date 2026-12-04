@@ -112,6 +112,7 @@ const (
 	ateRouterTLSPort           = int32(8443)
 	ateRouterMetricsOrAltPort  = int32(8444)
 	a2aBridgeExecutorAX        = "ax"
+	a2aSessionExecutorEnvVar   = "A2A_SESSION_EXECUTOR"
 	axDefaultAtespace          = "default"
 	axDefaultAgentGatewayName  = "kube-agents-agent-gw"
 	axDefaultTaskCPU           = "500m"
@@ -452,6 +453,34 @@ func buildAXGatewayBridgeContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 			{Name: axPodIdentityVolumeName, MountPath: axPodIdentityMountPath, ReadOnly: true},
 		},
 	}
+}
+
+// configureAXGatewaySessionContainer wires AX session executor settings and
+// Substrate mTLS mounts onto the gateway container in AX mode.
+func configureAXGatewaySessionContainer(agent *agentv1alpha1.PlatformAgent, c *corev1.Container) {
+	agentImage := resolveAgentImage(agent.Spec.Deployment, defaultPlatformAgentImage())
+	c.Env = append(c.Env,
+		corev1.EnvVar{Name: a2aSessionExecutorEnvVar, Value: a2aBridgeExecutorAX},
+		corev1.EnvVar{Name: axServerAddrEnvVar, Value: axServerAddr()},
+		corev1.EnvVar{Name: atenetRouterAddrEnvVar, Value: atenetRouterAddr()},
+		corev1.EnvVar{Name: "AX_ATESPACE", Value: axAtespaceFor(agent)},
+		corev1.EnvVar{Name: axAgentImageEnvVar, Value: resolveAXAgentImage(agentImage)},
+		corev1.EnvVar{Name: axAgentGatewayNameEnvVar, Value: axAgentGatewayNameFor(agent)},
+		corev1.EnvVar{Name: axTaskCPUEnvVar, Value: axTaskCPUFor(agent)},
+		corev1.EnvVar{Name: axTaskMemoryEnvVar, Value: axTaskMemoryFor(agent)},
+		corev1.EnvVar{Name: axSessionTTLEnvVar, Value: axSessionTTLFor(agent)},
+		corev1.EnvVar{Name: axInferenceCredentialURIEnvVar, Value: axInferenceCredentialURI(agent)},
+		corev1.EnvVar{Name: "PLATFORM_AGENT_NAME", Value: agent.Name},
+		corev1.EnvVar{Name: "ATENET_CERT_FILE", Value: axPodIdentityCertFile},
+		corev1.EnvVar{Name: "ATENET_CA_FILE", Value: axOIDCCAFile},
+		corev1.EnvVar{Name: "GOOGLE_GEMINI_BASE_URL", Value: fmt.Sprintf("http://%s.%s.svc.cluster.local", inferenceGatewayServiceName, agent.Namespace)},
+		corev1.EnvVar{Name: "KUBE_PROXY_URL", Value: axKubeProxyServiceURL(agent)},
+		corev1.EnvVar{Name: "CREDENTIAL_PROXY_URL", Value: fmt.Sprintf("https://%s-credential-proxy.%s.svc:%d", agent.Name, agent.Namespace, credentialProxyTLSPort)},
+	)
+	c.VolumeMounts = append(c.VolumeMounts,
+		corev1.VolumeMount{Name: axServiceDNSCAName, MountPath: axServiceDNSCAMountPath, ReadOnly: true},
+		corev1.VolumeMount{Name: axPodIdentityVolumeName, MountPath: axPodIdentityMountPath, ReadOnly: true},
+	)
 }
 
 // axGatewayEgressRules allows the A2A gateway pod to dial ax-server,

@@ -1175,3 +1175,148 @@ func TestAXModeSkipsProfilePoolsAndJobTemplates(t *testing.T) {
 		}
 	})
 }
+
+func TestAXModeGatewaySessionExecutor(t *testing.T) {
+	baseAgent := func(backend string) *agentv1alpha1.PlatformAgent {
+		return &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system"},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				ExecutionBackend: backend,
+			},
+		}
+	}
+	envMap := func(c corev1.Container) map[string]string {
+		out := make(map[string]string, len(c.Env))
+		for _, e := range c.Env {
+			out[e.Name] = e.Value
+		}
+		return out
+	}
+	hasMount := func(c corev1.Container, name string) bool {
+		for _, m := range c.VolumeMounts {
+			if m.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	countVolume := func(vols []corev1.Volume, name string) int {
+		n := 0
+		for _, v := range vols {
+			if v.Name == name {
+				n++
+			}
+		}
+		return n
+	}
+	hasGrant := func(list []string, target string) bool {
+		for _, item := range list {
+			if item == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("AX_ENABLED=true wires gateway session executor, mounts, and NATS grants", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "true")
+		agent := baseAgent("")
+		dep := buildA2AGatewayDeployment(agent)
+		gw := dep.Spec.Template.Spec.Containers[0]
+		if gw.Name != a2aGatewayContainerName {
+			t.Fatalf("first container = %q, want %q", gw.Name, a2aGatewayContainerName)
+		}
+		envs := envMap(gw)
+		for _, want := range []struct{ k, v string }{
+			{a2aSessionExecutorEnvVar, a2aBridgeExecutorAX},
+			{axServerAddrEnvVar, defaultAXServerAddr},
+			{atenetRouterAddrEnvVar, defaultAtenetRouterAddr},
+			{"AX_ATESPACE", axDefaultAtespace},
+			{axAgentGatewayNameEnvVar, axDefaultAgentGatewayName},
+			{axTaskCPUEnvVar, axDefaultTaskCPU},
+			{axTaskMemoryEnvVar, axDefaultTaskMemory},
+			{axSessionTTLEnvVar, axDefaultSessionTTL},
+			{"PLATFORM_AGENT_NAME", agent.Name},
+			{"ATENET_CERT_FILE", axPodIdentityCertFile},
+			{"ATENET_CA_FILE", axOIDCCAFile},
+			{"GOOGLE_GEMINI_BASE_URL", "http://inference-gateway.kubeagents-system.svc.cluster.local"},
+			{"KUBE_PROXY_URL", "https://platform-agent-kube-proxy.kubeagents-system.svc:8443"},
+			{"CREDENTIAL_PROXY_URL", "https://platform-agent-credential-proxy.kubeagents-system.svc:8767"},
+		} {
+			if got := envs[want.k]; got != want.v {
+				t.Errorf("gateway env %s = %q, want %q", want.k, got, want.v)
+			}
+		}
+		if envs[axAgentImageEnvVar] == "" {
+			t.Errorf("gateway env %s is empty", axAgentImageEnvVar)
+		}
+		if envs[axInferenceCredentialURIEnvVar] == "" {
+			t.Errorf("gateway env %s is empty", axInferenceCredentialURIEnvVar)
+		}
+		if !hasMount(gw, axServiceDNSCAName) || !hasMount(gw, axPodIdentityVolumeName) {
+			t.Errorf("gateway container missing AX mounts: %+v", gw.VolumeMounts)
+		}
+		if countVolume(dep.Spec.Template.Spec.Volumes, axServiceDNSCAName) != 1 {
+			t.Errorf("expected exactly 1 %s volume on gateway pod", axServiceDNSCAName)
+		}
+		if countVolume(dep.Spec.Template.Spec.Volumes, axPodIdentityVolumeName) != 1 {
+			t.Errorf("expected exactly 1 %s volume on gateway pod", axPodIdentityVolumeName)
+		}
+
+		id := gatewayIdentity(agent, agent.Namespace)
+		for _, pub := range []string{
+			"a2a.tasks.*.*.events",
+			"$KV.runtime-state.ax-grant.>",
+			"$KV.runtime-state.ax-history.>",
+			"$JS.API.STREAM.INFO.KV_runtime-state",
+			"$JS.API.DIRECT.GET.KV_runtime-state.$KV.runtime-state.ax-history.>",
+			"$JS.API.DIRECT.GET.KV_runtime-state.$KV.runtime-state.ax-grant.>",
+		} {
+			if !hasGrant(id.publish, pub) {
+				t.Errorf("AX gatewayIdentity missing publish grant %q", pub)
+			}
+		}
+		if !hasGrant(id.subscribe, "a2a.tasks.*.*.in") {
+			t.Errorf("AX gatewayIdentity missing subscribe grant %q", "a2a.tasks.*.*.in")
+		}
+	})
+
+	t.Run("pods backend or AX_ENABLED off omits AX gateway session config and grants", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			axEnabled string
+			backend   string
+		}{
+			{name: "AX_ENABLED off", axEnabled: "", backend: ""},
+			{name: "pods override", axEnabled: "true", backend: agentv1alpha1.ExecutionBackendPods},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("AX_ENABLED", tc.axEnabled)
+				agent := baseAgent(tc.backend)
+				dep := buildA2AGatewayDeployment(agent)
+				gw := dep.Spec.Template.Spec.Containers[0]
+				envs := envMap(gw)
+				if got := envs[a2aSessionExecutorEnvVar]; got != "" {
+					t.Errorf("%s = %q, want empty", a2aSessionExecutorEnvVar, got)
+				}
+				if hasMount(gw, axServiceDNSCAName) || hasMount(gw, axPodIdentityVolumeName) {
+					t.Errorf("non-AX gateway container must not mount AX volumes")
+				}
+				id := gatewayIdentity(agent, agent.Namespace)
+				for _, forbidden := range []string{
+					"a2a.tasks.*.*.events",
+					"$KV.runtime-state.ax-grant.>",
+					"$KV.runtime-state.ax-history.>",
+					"$JS.API.STREAM.INFO.KV_runtime-state",
+				} {
+					if hasGrant(id.publish, forbidden) {
+						t.Errorf("non-AX gatewayIdentity must not include publish grant %q", forbidden)
+					}
+				}
+				if hasGrant(id.subscribe, "a2a.tasks.*.*.in") {
+					t.Errorf("non-AX gatewayIdentity must not include subscribe grant %q", "a2a.tasks.*.*.in")
+				}
+			})
+		}
+	})
+}
