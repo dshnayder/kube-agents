@@ -483,10 +483,13 @@ func configureAXGatewaySessionContainer(agent *agentv1alpha1.PlatformAgent, c *c
 	)
 }
 
-// axGatewayEgressRules allows the A2A gateway pod to dial ax-server,
-// atenet-router, and ate-idp-server across the ax-system and ate-system
-// namespaces.
-func axGatewayEgressRules() []networkingv1.NetworkPolicyEgressRule {
+// axGatewayEgressRules allows the A2A gateway pod to reach ax-server,
+// atenet-router, ate-idp-server, and the inference gateway in AX mode.
+func axGatewayEgressRules(agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyEgressRule {
+	ns := "kubeagents-system"
+	if agent != nil && agent.Namespace != "" {
+		ns = agent.Namespace
+	}
 	return []networkingv1.NetworkPolicyEgressRule{
 		{
 			Ports: []networkingv1.NetworkPolicyPort{tcpPort(axServerPort)},
@@ -505,6 +508,16 @@ func axGatewayEgressRules() []networkingv1.NetworkPolicyEgressRule {
 			To: []networkingv1.NetworkPolicyPeer{
 				namespacedPodPeer(ateSystemNamespace, map[string]string{"app": ateRouterAppLabel}),
 				namespacedPodPeer(ateSystemNamespace, map[string]string{"app": ateIDPAppLabel}),
+			},
+		},
+		{
+			Ports: []networkingv1.NetworkPolicyPort{
+				tcpPort(a2aLiteLLMServicePort),
+				tcpPort(a2aLiteLLMUpstreamPort),
+				tcpPort(a2aLiteLLMContainerPort),
+			},
+			To: []networkingv1.NetworkPolicyPeer{
+				namespacedPodPeer(ns, map[string]string{"app": "litellm"}),
 			},
 		},
 	}

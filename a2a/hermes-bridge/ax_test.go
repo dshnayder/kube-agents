@@ -16,6 +16,8 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,6 +42,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/gke-labs/kube-agents/a2a/axexec"
 	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -1971,4 +1974,50 @@ func TestAX_InferenceCredentialURIReplaceHeader(t *testing.T) {
 			t.Errorf("ReplaceHeaders[0] = (%q, %q), want (x-goog-api-key, %q)", headers[0].GetHeader(), headers[0].GetCredentialUri(), uri)
 		}
 	})
+}
+
+func TestAX_InjectsRuntimeModelIdentity(t *testing.T) {
+	modelInfoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/model/info" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.1-pro-preview"},"model_info":{"litellm_provider":"vertex_ai"}}]}`))
+	}))
+	defer modelInfoSrv.Close()
+
+	_, axAddr, fakeProc, routerAddr := startTestAXAndRouter(t, nil)
+	exec := newTestAXExecWithConfig(t, axAddr, routerAddr, nil, func(cfg *Config) {
+		cfg.APIModel = "model-default"
+	})
+	exec.modelIdentity = axexec.NewModelIdentityResolver(axexec.ModelIdentityConfig{
+		BaseURL:         modelInfoSrv.URL,
+		ConfiguredModel: "model-default",
+	})
+
+	if _, err := exec.RunTurn(context.Background(), "sess-model-id", "What model are you running on?"); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	fakeProc.mu.Lock()
+	if len(fakeProc.calls) != 1 {
+		fakeProc.mu.Unlock()
+		t.Fatalf("calls = %d, want 1", len(fakeProc.calls))
+	}
+	var env coreagentwire.Envelope
+	if err := json.Unmarshal(bytes.TrimSpace(fakeProc.calls[0].stdinBytes), &env); err != nil {
+		fakeProc.mu.Unlock()
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	fakeProc.mu.Unlock()
+
+	for _, want := range []string{
+		"[RUNTIME MODEL IDENTITY]",
+		"Backing model: gemini-3.1-pro-preview (Gemini 3.1 Pro Preview)",
+		"Provider: Google Cloud Vertex AI (vertex_ai)",
+	} {
+		if !strings.Contains(env.Message, want) {
+			t.Errorf("envelope message missing %q:\n%s", want, env.Message)
+		}
+	}
 }

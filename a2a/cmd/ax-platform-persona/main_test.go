@@ -59,6 +59,14 @@ func TestBuildAndVerifyPlatformPersona(t *testing.T) {
 		"## 7. Incident Triage Communication Policy",
 		"## 8. kube-agents System Architecture & Deployment",
 		"Never call `kanban_*` tools",
+		"### Session Control",
+		"`/new`",
+		"`/reset`",
+		"`/hermes new`",
+		"`/undo`",
+		"### Chat Answer Layout",
+		"`[next: <short action label>]`",
+		"before answering GKE or Kubernetes",
 	} {
 		if !strings.Contains(r.Instructions, want) {
 			t.Errorf("rendered instructions.md missing %q", want)

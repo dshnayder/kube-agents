@@ -23,6 +23,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/axexec"
 	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
 )
@@ -178,6 +179,9 @@ type AXSessionSpawner struct {
 	historyMu  sync.Mutex
 	memHistory map[string][]json.RawMessage
 
+	modelIdentityMu sync.Mutex
+	modelIdentity   *axexec.ModelIdentityResolver
+
 	reaperCancel context.CancelFunc
 	reaperWG     sync.WaitGroup
 }
@@ -272,6 +276,21 @@ func (s *AXSessionSpawner) inferenceGatewayURL() string {
 		return u
 	}
 	return fmt.Sprintf("http://inference-gateway.%s.svc.cluster.local", s.cfg.PodNamespace)
+}
+
+func (s *AXSessionSpawner) resolveModelIdentity(ctx context.Context) string {
+	s.modelIdentityMu.Lock()
+	resolver := s.modelIdentity
+	if resolver == nil {
+		resolver = axexec.NewModelIdentityResolver(axexec.ModelIdentityConfig{
+			BaseURL:         s.inferenceGatewayURL(),
+			ConfiguredModel: s.cfg.Model,
+			Now:             s.cfg.Now,
+		})
+		s.modelIdentity = resolver
+	}
+	s.modelIdentityMu.Unlock()
+	return resolver.ResolveBlock(ctx)
 }
 
 func (s *AXSessionSpawner) kubeProxyURL() string {
@@ -919,6 +938,8 @@ func (s *AXSessionSpawner) executeTurn(ctx context.Context, runner *axSessionRun
 		}
 	}
 
+	prompt = axexec.AppendModelIdentity(prompt, s.resolveModelIdentity(ctx))
+
 	policy, err := s.axToolPolicy()
 	if err != nil {
 		publishTerminal(lib.StateFailed, err.Error())
@@ -1023,11 +1044,26 @@ func (s *AXSessionSpawner) executeTurn(ctx context.Context, runner *axSessionRun
 	pubCtx, cancel := context.WithTimeout(context.Background(), axEventPublishTimeout)
 	defer cancel()
 	if decoded.result.Text != "" {
-		if err := exec.PublishArtifact(pubCtx, lib.Artifact{
+		parts := []lib.Part{{Kind: "text", Text: chatanswer.VisibleOr(decoded.result.Text)}}
+		if part, ok := chatanswer.ResultPart(decoded.result.Text); ok {
+			parts = append(parts, part)
+		}
+		err := exec.PublishArtifact(pubCtx, lib.Artifact{
 			ArtifactID: "artifact-" + env.TaskID + "-result",
 			Name:       lib.ArtifactResult,
-			Parts:      []lib.Part{{Kind: "text", Text: decoded.result.Text}},
-		}); err != nil {
+			Parts:      parts,
+		})
+		var refused *lib.A2AError
+		if err != nil && len(parts) > 1 && errors.As(err, &refused) && refused.Code == lib.CodeInvalidParams {
+			s.cfg.Logger.Warn("AX session result too large with chat message; publishing text only",
+				"session", runner.podName, "task", env.TaskID, "err", err)
+			err = exec.PublishArtifact(pubCtx, lib.Artifact{
+				ArtifactID: "artifact-" + env.TaskID + "-result",
+				Name:       lib.ArtifactResult,
+				Parts:      parts[:1],
+			})
+		}
+		if err != nil {
 			publishTerminal(lib.StateFailed, err.Error())
 			return fmt.Errorf("publish result artifact for %s/%s: %w", runner.podName, env.TaskID, err)
 		}

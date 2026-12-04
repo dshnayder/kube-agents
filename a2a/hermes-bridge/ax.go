@@ -120,6 +120,9 @@ type axExecutor struct {
 	historyKV  jetstream.KeyValue
 	memHistory map[string][]json.RawMessage
 
+	modelIdentityMu sync.Mutex
+	modelIdentity   *axexec.ModelIdentityResolver
+
 	sessionReapInterval time.Duration
 	nowFunc             func() time.Time
 
@@ -263,6 +266,21 @@ func (e *axExecutor) axModelName() string {
 		return DefaultAPIModel
 	}
 	return model
+}
+
+func (e *axExecutor) resolveModelIdentity(ctx context.Context) string {
+	e.modelIdentityMu.Lock()
+	resolver := e.modelIdentity
+	if resolver == nil {
+		resolver = axexec.NewModelIdentityResolver(axexec.ModelIdentityConfig{
+			BaseURL:         e.inferenceGatewayURL(),
+			ConfiguredModel: e.axModelName(),
+			Now:             func() time.Time { return e.now() },
+		})
+		e.modelIdentity = resolver
+	}
+	e.modelIdentityMu.Unlock()
+	return resolver.ResolveBlock(ctx)
 }
 
 // buildAgentGateway returns the single AX Gateway for the agent task.
@@ -735,8 +753,9 @@ func (e *axExecutor) execInActor(ctx context.Context, atespace, targetTask, acto
 	if err != nil {
 		return "", err
 	}
+	turnPrompt := axexec.AppendModelIdentity(cleanPrompt, e.resolveModelIdentity(ctx))
 	envelopeBytes, err := json.Marshal(coreagentwire.Envelope{
-		Message: cleanPrompt,
+		Message: turnPrompt,
 		Session: sessionID,
 		History: history,
 		Policy:  policy,

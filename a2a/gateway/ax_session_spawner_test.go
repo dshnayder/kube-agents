@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +27,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/axexec"
 	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 )
 
@@ -526,8 +529,8 @@ func TestAXSessionSpawnerLifecycleAndReuse(t *testing.T) {
 	if task1.State != lib.StateCompleted {
 		t.Fatalf("task-1 state = %q, want %q", task1.State, lib.StateCompleted)
 	}
-	if len(task1.Artifacts) != 1 || len(task1.Artifacts[0].Parts) != 1 || task1.Artifacts[0].Parts[0].Text != "answer-1" {
-		t.Fatalf("task-1 artifacts = %+v, want answer-1", task1.Artifacts)
+	if len(task1.Artifacts) != 1 || len(task1.Artifacts[0].Parts) != 2 || task1.Artifacts[0].Parts[0].Text != "answer-1" || task1.Artifacts[0].Parts[1].Kind != "data" {
+		t.Fatalf("task-1 artifacts = %+v, want text answer-1 + chat data part", task1.Artifacts)
 	}
 
 	// Verify axgrants.Grant was active during turn 1 and revoked after turn 1.
@@ -708,5 +711,99 @@ func TestAXSessionSpawnerWarmAndOrphans(t *testing.T) {
 	}
 	if len(orphans) != 1 || orphans[0].PodName != "session-lynx-9999" || orphans[0].SessionKey != "slack:C9:1" {
 		t.Fatalf("TerminalOrphans = %+v, want 1 crashed session orphan", orphans)
+	}
+}
+
+func TestAXSessionSpawnerChatAnswerAndModelIdentity(t *testing.T) {
+	ctx := context.Background()
+
+	modelInfoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/model/info" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.1-pro-preview"},"model_info":{"litellm_provider":"vertex_ai"}}]}`))
+	}))
+	defer modelInfoSrv.Close()
+
+	replies := []string{
+		"A PodDisruptionBudget limits voluntary disruptions such as drains and evictions. It does not protect against involuntary disruptions like node failures.",
+		"Three ways to roll out the change:\n\n- **All at once**: fastest, highest blast radius.\n- **Region by region**: balanced speed and blast radius.\n- **Canary cluster first**: slowest, lowest blast radius.\n\nWhich one should I go with?",
+		"payments-api is OOMKilled against its 64Mi memory limit.\n\n[next: raise payments-api's memory limit]",
+	}
+	var turnMu sync.Mutex
+	var turnIdx int
+	spawner, _, procSrv, bus, _ := startAXSessionTestEnv(t, func(_ string, _ []byte) ([]byte, []byte, int32) {
+		turnMu.Lock()
+		reply := replies[turnIdx]
+		turnIdx++
+		turnMu.Unlock()
+		return coreAgentSuccessOutput(`{"role":"user","text":"turn"}`, reply), nil, 0
+	})
+	spawner.cfg.GeminiBaseURL = modelInfoSrv.URL
+
+	podName := "session-chat-layout"
+	rec := &SessionRecord{
+		Key:        "slack:C1:layout",
+		ContextID:  "ctx-layout",
+		BusSession: podName,
+		Addressee:  podName,
+	}
+
+	// Turn 1: headline + model identity injected into prompt.
+	seq1 := publishSessionPrompt(t, bus, podName, "task-headline", "ctx-layout", "what is a PDB?")
+	if _, err := spawner.Spawn(ctx, rec, "task-headline", "", seq1); err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	t1 := waitForTaskFinal(t, bus, podName, "task-headline")
+	if t1.State != lib.StateCompleted || len(t1.Artifacts) != 1 || len(t1.Artifacts[0].Parts) != 2 {
+		t.Fatalf("task-headline = %+v, want completed with text + chat data part", t1)
+	}
+	var msg1 chatmsg.Message
+	if err := json.Unmarshal(t1.Artifacts[0].Parts[1].Data, &msg1); err != nil {
+		t.Fatalf("unmarshal task-headline chat data: %v", err)
+	}
+	if msg1.Schema != chatmsg.Schema || msg1.Headline == "" {
+		t.Fatalf("task-headline chat msg = %+v, want schema %q and non-empty headline", msg1, chatmsg.Schema)
+	}
+
+	// Turn 2: choices offered as buttons.
+	publishSessionPrompt(t, bus, podName, "task-choices", "ctx-layout", "rollout options?")
+	t2 := waitForTaskFinal(t, bus, podName, "task-choices")
+	if t2.State != lib.StateCompleted || len(t2.Artifacts) != 1 || len(t2.Artifacts[0].Parts) != 2 {
+		t.Fatalf("task-choices = %+v, want completed with text + chat data part", t2)
+	}
+	var msg2 chatmsg.Message
+	if err := json.Unmarshal(t2.Artifacts[0].Parts[1].Data, &msg2); err != nil {
+		t.Fatalf("unmarshal task-choices chat data: %v", err)
+	}
+	if len(msg2.Choices) < 2 {
+		t.Fatalf("task-choices choices = %+v, want >= 2 choices", msg2.Choices)
+	}
+
+	// Turn 3: next-step button extracted and [next: ...] stripped from visible text.
+	publishSessionPrompt(t, bus, podName, "task-next", "ctx-layout", "why OOMKilled?")
+	t3 := waitForTaskFinal(t, bus, podName, "task-next")
+	if t3.State != lib.StateCompleted || len(t3.Artifacts) != 1 || len(t3.Artifacts[0].Parts) != 2 {
+		t.Fatalf("task-next = %+v, want completed with text + chat data part", t3)
+	}
+	if strings.Contains(t3.Artifacts[0].Parts[0].Text, "[next:") {
+		t.Fatalf("task-next visible text leaked step line: %q", t3.Artifacts[0].Parts[0].Text)
+	}
+	var msg3 chatmsg.Message
+	if err := json.Unmarshal(t3.Artifacts[0].Parts[1].Data, &msg3); err != nil {
+		t.Fatalf("unmarshal task-next chat data: %v", err)
+	}
+	if len(msg3.Choices) != 1 || !msg3.Choices[0].Next || msg3.Choices[0].Text != "raise payments-api's memory limit" {
+		t.Fatalf("task-next choices = %+v, want 1 next-step choice", msg3.Choices)
+	}
+
+	// Verify [RUNTIME MODEL IDENTITY] was injected into the core-agent prompt.
+	procSrv.mu.Lock()
+	firstPrompt := procSrv.seenEnvs[0].Message
+	procSrv.mu.Unlock()
+	if !strings.Contains(firstPrompt, "[RUNTIME MODEL IDENTITY]") || !strings.Contains(firstPrompt, "gemini-3.1-pro-preview") {
+		t.Fatalf("turn 1 prompt missing [RUNTIME MODEL IDENTITY]: %q", firstPrompt)
 	}
 }

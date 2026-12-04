@@ -610,8 +610,8 @@ func TestAXModeGatewayEgressPolicyAllowsAXAndATE(t *testing.T) {
 
 	t.Setenv("AX_ENABLED", "")
 	offNP := buildA2AGatewayEgressPolicy(agent, nil, nil)
-	if hasNS(offNP, "ax-system", "app.kubernetes.io/name", "ax-server") || hasNS(offNP, "ate-system", "app", "atenet-router") {
-		t.Errorf("non-AX gateway egress policy must not include ax-system or ate-system peers")
+	if hasNS(offNP, "ax-system", "app.kubernetes.io/name", "ax-server") || hasNS(offNP, "ate-system", "app", "atenet-router") || hasNS(offNP, agent.Namespace, "app", "litellm") {
+		t.Errorf("non-AX gateway egress policy must not include ax-system, ate-system, or litellm peers")
 	}
 
 	t.Setenv("AX_ENABLED", "true")
@@ -624,6 +624,9 @@ func TestAXModeGatewayEgressPolicyAllowsAXAndATE(t *testing.T) {
 	}
 	if !hasNS(onNP, "ate-system", "app", "ate-idp-server") {
 		t.Errorf("AX gateway egress policy missing ate-system/ate-idp-server peer")
+	}
+	if !hasNS(onNP, agent.Namespace, "app", "litellm") {
+		t.Errorf("AX gateway egress policy missing %s/litellm peer", agent.Namespace)
 	}
 }
 
