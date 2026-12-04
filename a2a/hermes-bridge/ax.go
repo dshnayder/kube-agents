@@ -82,9 +82,10 @@ const (
 	axReResumeInterval        = time.Second
 	axSuspendTimeout          = 30 * time.Second
 	axSignalTimeout           = 5 * time.Second
-	axGetProcessPollInterval  = 100 * time.Millisecond
-	credentialProxyTLSPort    = 8767
-	credentialProxyAudienceID = "kubeagents-credential-proxy"
+	axGetProcessPollInterval   = 100 * time.Millisecond
+	axMaxStreamReconnectErrors = 5
+	credentialProxyTLSPort     = 8767
+	credentialProxyAudienceID  = "kubeagents-credential-proxy"
 )
 
 var clusterAgentPrefixRe = regexp.MustCompile(`^@(cluster-agent-[A-Za-z0-9-]+)(?:\s+(?s:(.*)))?$`)
@@ -711,9 +712,19 @@ func isTransientAXCode(code codes.Code) bool {
 	return code == codes.Unavailable || code == codes.ResourceExhausted || code == codes.Aborted
 }
 
+// isReconnectableStreamError reports whether the bridge can recover a
+// StreamProcessOutput error from the last received byte offsets.
+// Envoy route timeouts reset an active HTTP/2 stream after response headers.
+// grpc-go reports these resets as Internal, Unknown, or Canceled while the
+// caller context stays active.
 func isReconnectableStreamError(err error) bool {
-	code := status.Code(err)
-	return code == codes.Unavailable || code == codes.DeadlineExceeded || code == codes.Aborted
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Aborted,
+		codes.Internal, codes.Unknown, codes.Canceled:
+		return true
+	default:
+		return false
+	}
 }
 
 func isTaskRunningAndReady(task *axv1alpha1.Task) bool {
@@ -1062,6 +1073,7 @@ func (e *axExecutor) runProcessInActor(ctx context.Context, atespace, actor stri
 	var stderrBuf bytes.Buffer
 	sawExit := false
 	var exitCode int32
+	consecutiveErrors := 0
 
 streamLoop:
 	for {
@@ -1072,13 +1084,21 @@ streamLoop:
 			Follow:       true,
 		})
 		if err != nil {
-			if outCtx.Err() == nil && isReconnectableStreamError(err) {
-				select {
-				case <-outCtx.Done():
-					return nil, nil, 0, outCtx.Err()
-				case <-time.After(e.getProcessPollInterval):
-					continue streamLoop
+			if outCtx.Err() == nil && isReconnectableStreamError(err) &&
+				e.shouldRetryStreamError(outCtx, processID, &consecutiveErrors, axMaxStreamReconnectErrors) {
+				if e.cfg.Logger != nil {
+					e.cfg.Logger.Warn("reopen AX process output stream after open error",
+						"actor", targetHeader,
+						"process_id", processID,
+						"stdout_offset", stdoutBuf.Len(),
+						"stderr_offset", stderrBuf.Len(),
+						"code", status.Code(err).String(),
+						"err", err)
 				}
+				if waitErr := waitStreamRetry(outCtx, e.getProcessPollInterval); waitErr != nil {
+					return nil, nil, 0, waitErr
+				}
+				continue streamLoop
 			}
 			return nil, nil, 0, fmt.Errorf("stream process %s output in actor %s: %w", processID, targetHeader, err)
 		}
@@ -1086,11 +1106,17 @@ streamLoop:
 		for {
 			msg, recvErr := stream.Recv()
 			if msg != nil {
+				gotBytes := false
 				if outBytes := msg.GetStdout(); len(outBytes) > 0 {
 					_, _ = stdoutBuf.Write(outBytes)
+					gotBytes = true
 				}
 				if errBytes := msg.GetStderr(); len(errBytes) > 0 {
 					_, _ = stderrBuf.Write(errBytes)
+					gotBytes = true
+				}
+				if gotBytes {
+					consecutiveErrors = 0
 				}
 				if exitProc := msg.GetExit(); exitProc != nil {
 					sawExit = true
@@ -1105,7 +1131,20 @@ streamLoop:
 				if sawExit {
 					break streamLoop
 				}
-				if outCtx.Err() == nil && isReconnectableStreamError(recvErr) {
+				if outCtx.Err() == nil && isReconnectableStreamError(recvErr) &&
+					e.shouldRetryStreamError(outCtx, processID, &consecutiveErrors, axMaxStreamReconnectErrors) {
+					if e.cfg.Logger != nil {
+						e.cfg.Logger.Warn("reopen AX process output stream after recv error",
+							"actor", targetHeader,
+							"process_id", processID,
+							"stdout_offset", stdoutBuf.Len(),
+							"stderr_offset", stderrBuf.Len(),
+							"code", status.Code(recvErr).String(),
+							"err", recvErr)
+					}
+					if waitErr := waitStreamRetry(outCtx, e.getProcessPollInterval); waitErr != nil {
+						return nil, nil, 0, waitErr
+					}
 					continue streamLoop
 				}
 				return nil, nil, 0, fmt.Errorf("read process %s output in actor %s: %w", processID, targetHeader, recvErr)
@@ -1152,6 +1191,46 @@ func (e *axExecutor) writeProcessStdin(ctx context.Context, processID string, da
 	}
 	_, err = stream.CloseAndRecv()
 	return err
+}
+
+// shouldRetryStreamError checks whether the bridge should reopen StreamProcessOutput
+// after a reconnectable error. It resets consecutiveErrors when GetProcess confirms
+// that the process still runs. It stops immediately on NotFound and caps
+// consecutive failures otherwise.
+func (e *axExecutor) shouldRetryStreamError(ctx context.Context, processID string, consecutiveErrors *int, maxErrors int) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	proc, err := e.procClient.GetProcess(ctx, &ateenvv1alpha.GetProcessRequest{
+		ProcessId: processID,
+	})
+	if ctx.Err() != nil {
+		return false
+	}
+	if err == nil {
+		if proc.GetState() == ateenvv1alpha.ProcessState_PROCESS_STATE_RUNNING {
+			*consecutiveErrors = 0
+			return true
+		}
+		*consecutiveErrors++
+		return *consecutiveErrors <= maxErrors
+	}
+	if status.Code(err) == codes.NotFound {
+		return false
+	}
+	*consecutiveErrors++
+	return *consecutiveErrors <= maxErrors
+}
+
+func waitStreamRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (e *axExecutor) waitForProcessExit(ctx context.Context, processID, targetHeader string) (int32, error) {

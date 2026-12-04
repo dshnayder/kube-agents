@@ -204,6 +204,9 @@ type fakeProcessServer struct {
 	stdinClosed     map[string]chan struct{}
 	streamRequests  []*ateenvv1alpha.StreamProcessOutputRequest
 	dropFirstStream bool
+	streamHook      func(attempt int, req *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) (bool, error)
+	getProcessHook  func(req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error)
+	getProcessCalls int
 	signals         []ateenvv1alpha.Signal
 	holdTurn        chan struct{}
 	turnActive      chan struct{}
@@ -314,6 +317,7 @@ func (p *fakeProcessServer) WriteProcessInput(stream grpc.ClientStreamingServer[
 func (p *fakeProcessServer) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) error {
 	p.mu.Lock()
 	p.streamRequests = append(p.streamRequests, proto.Clone(req).(*ateenvv1alpha.StreamProcessOutputRequest))
+	attempt := len(p.streamRequests)
 	var call recordedProcessCall
 	for _, c := range p.calls {
 		if c.processID == req.GetProcessId() {
@@ -328,6 +332,7 @@ func (p *fakeProcessServer) StreamProcessOutput(req *ateenvv1alpha.StreamProcess
 	if dropFirst {
 		p.dropFirstStream = false
 	}
+	streamHook := p.streamHook
 	handler := p.handler
 	p.mu.Unlock()
 
@@ -336,6 +341,12 @@ func (p *fakeProcessServer) StreamProcessOutput(req *ateenvv1alpha.StreamProcess
 		case <-stdinCh:
 		case <-stream.Context().Done():
 			return stream.Context().Err()
+		}
+	}
+
+	if streamHook != nil {
+		if handled, err := streamHook(attempt, req, stream); handled {
+			return err
 		}
 	}
 
@@ -407,6 +418,20 @@ func (p *fakeProcessServer) StreamProcessOutput(req *ateenvv1alpha.StreamProcess
 			},
 		},
 	})
+}
+
+func (p *fakeProcessServer) GetProcess(_ context.Context, req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
+	p.mu.Lock()
+	p.getProcessCalls++
+	hook := p.getProcessHook
+	p.mu.Unlock()
+	if hook != nil {
+		return hook(req)
+	}
+	return &ateenvv1alpha.Process{
+		ProcessId: req.GetProcessId(),
+		State:     ateenvv1alpha.ProcessState_PROCESS_STATE_RUNNING,
+	}, nil
 }
 
 func (p *fakeProcessServer) SignalProcess(_ context.Context, req *ateenvv1alpha.SignalProcessRequest) (*ateenvv1alpha.Process, error) {
@@ -925,6 +950,216 @@ func TestAX_ResumeBackoffAndStreamReconnect(t *testing.T) {
 	fakeProc.mu.Unlock()
 	if reqs < 2 {
 		t.Errorf("streamRequests = %d, want >= 2", reqs)
+	}
+}
+
+func TestAX_StreamReconnectOnHTTP2ResetAndZeroOutput(t *testing.T) {
+	_, axAddr, fakeProc, routerAddr := startTestAXAndRouter(t, nil)
+
+	fullStdout := mustEncodeCoreAgentLines(
+		coreagentwire.Event{Type: coreagentwire.TypeInit, Session: "a2a-reset", Model: "model-default"},
+		coreagentwire.Event{Type: coreagentwire.TypeResult, Text: "answer after long turn"},
+	)
+	fullStderr := []byte("stderr-chunk-1\nstderr-chunk-2\n")
+	const splitStdout = 10
+	const splitStderr = 7
+
+	resetCodes := []codes.Code{
+		codes.Internal,
+		codes.Unknown,
+		codes.Canceled,
+		codes.Internal,
+		codes.Unknown,
+		codes.Canceled,
+		codes.Internal,
+	}
+
+	fakeProc.getProcessHook = func(req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
+		return &ateenvv1alpha.Process{
+			ProcessId: req.GetProcessId(),
+			State:     ateenvv1alpha.ProcessState_PROCESS_STATE_RUNNING,
+		}, nil
+	}
+
+	fakeProc.streamHook = func(attempt int, req *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) (bool, error) {
+		if attempt == 1 {
+			if err := stream.Send(&ateenvv1alpha.ProcessOutput{
+				Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: fullStdout[:splitStdout]},
+			}); err != nil {
+				return true, err
+			}
+			if err := stream.Send(&ateenvv1alpha.ProcessOutput{
+				Output: &ateenvv1alpha.ProcessOutput_Stderr{Stderr: fullStderr[:splitStderr]},
+			}); err != nil {
+				return true, err
+			}
+			return true, status.Error(resetCodes[0], "envoy route timeout reset")
+		}
+		if req.GetStdoutOffset() != splitStdout || req.GetStderrOffset() != splitStderr {
+			return true, status.Errorf(codes.InvalidArgument, "unexpected offsets stdout=%d stderr=%d", req.GetStdoutOffset(), req.GetStderrOffset())
+		}
+		if attempt <= len(resetCodes) {
+			return true, status.Error(resetCodes[attempt-1], "silent turn route timeout reset")
+		}
+		if err := stream.Send(&ateenvv1alpha.ProcessOutput{
+			Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: fullStdout[splitStdout:]},
+		}); err != nil {
+			return true, err
+		}
+		if err := stream.Send(&ateenvv1alpha.ProcessOutput{
+			Output: &ateenvv1alpha.ProcessOutput_Stderr{Stderr: fullStderr[splitStderr:]},
+		}); err != nil {
+			return true, err
+		}
+		return true, stream.Send(&ateenvv1alpha.ProcessOutput{
+			Output: &ateenvv1alpha.ProcessOutput_Exit{
+				Exit: &ateenvv1alpha.Process{
+					ProcessId: req.GetProcessId(),
+					State:     ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED,
+					ExitCode:  0,
+				},
+			},
+		})
+	}
+
+	exec := newTestAXExec(t, axAddr, routerAddr, nil)
+	ans, err := exec.RunTurn(context.Background(), "a2a-reset", "long silent turn")
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if ans != "answer after long turn" {
+		t.Fatalf("answer = %q, want %q", ans, "answer after long turn")
+	}
+
+	fakeProc.mu.Lock()
+	streamCount := len(fakeProc.streamRequests)
+	getProcCount := fakeProc.getProcessCalls
+	fakeProc.mu.Unlock()
+	if streamCount != len(resetCodes)+1 {
+		t.Errorf("streamRequests = %d, want %d", streamCount, len(resetCodes)+1)
+	}
+	if getProcCount != len(resetCodes) {
+		t.Errorf("getProcessCalls = %d, want %d", getProcCount, len(resetCodes))
+	}
+}
+
+func TestAX_StreamReconnectCapAndNotFoundStop(t *testing.T) {
+	t.Run("caps repeated stream and GetProcess failures", func(t *testing.T) {
+		_, axAddr, fakeProc, routerAddr := startTestAXAndRouter(t, nil)
+		fakeProc.streamHook = func(_ int, _ *ateenvv1alpha.StreamProcessOutputRequest, _ grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) (bool, error) {
+			return true, status.Error(codes.Internal, "broken stream")
+		}
+		fakeProc.getProcessHook = func(_ *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
+			return nil, status.Error(codes.Unavailable, "router unavailable")
+		}
+
+		exec := newTestAXExec(t, axAddr, routerAddr, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err := exec.RunTurn(ctx, "a2a-cap", "hello")
+		if err == nil {
+			t.Fatal("expected error when stream and GetProcess repeatedly fail")
+		}
+		if !strings.Contains(err.Error(), "broken stream") {
+			t.Errorf("err = %v, want broken stream", err)
+		}
+
+		fakeProc.mu.Lock()
+		streamCount := len(fakeProc.streamRequests)
+		getProcCount := fakeProc.getProcessCalls
+		fakeProc.mu.Unlock()
+		if streamCount != axMaxStreamReconnectErrors+1 {
+			t.Errorf("streamRequests = %d, want %d", streamCount, axMaxStreamReconnectErrors+1)
+		}
+		if getProcCount != axMaxStreamReconnectErrors+1 {
+			t.Errorf("getProcessCalls = %d, want %d", getProcCount, axMaxStreamReconnectErrors+1)
+		}
+	})
+
+	t.Run("stops immediately when GetProcess returns NotFound", func(t *testing.T) {
+		_, axAddr, fakeProc, routerAddr := startTestAXAndRouter(t, nil)
+		fakeProc.streamHook = func(_ int, _ *ateenvv1alpha.StreamProcessOutputRequest, _ grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) (bool, error) {
+			return true, status.Error(codes.Internal, "stream reset")
+		}
+		fakeProc.getProcessHook = func(req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
+			return nil, status.Errorf(codes.NotFound, "process %s not found", req.GetProcessId())
+		}
+
+		exec := newTestAXExec(t, axAddr, routerAddr, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err := exec.RunTurn(ctx, "a2a-notfound", "hello")
+		if err == nil {
+			t.Fatal("expected error when GetProcess returns NotFound")
+		}
+
+		fakeProc.mu.Lock()
+		streamCount := len(fakeProc.streamRequests)
+		getProcCount := fakeProc.getProcessCalls
+		fakeProc.mu.Unlock()
+		if streamCount != 1 {
+			t.Errorf("streamRequests = %d, want 1", streamCount)
+		}
+		if getProcCount != 1 {
+			t.Errorf("getProcessCalls = %d, want 1", getProcCount)
+		}
+	})
+}
+
+func TestAX_CancelDuringStreamErrorDoesNotRetry(t *testing.T) {
+	_, axAddr, fakeProc, routerAddr := startTestAXAndRouter(t, nil)
+	started := make(chan struct{}, 1)
+	fakeProc.streamHook = func(_ int, _ *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) (bool, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-stream.Context().Done()
+		return true, status.Error(codes.Internal, "stream reset during cancel")
+	}
+
+	exec := newTestAXExec(t, axAddr, routerAddr, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := exec.RunTurn(ctx, "a2a-cancel-stream", "long turn")
+		errCh <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream to start")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected error on canceled turn")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RunTurn to return after cancel")
+	}
+
+	select {
+	case sig := <-fakeProc.signalCh:
+		if sig != ateenvv1alpha.Signal_SIGNAL_TERM {
+			t.Fatalf("signal = %v, want SIGNAL_TERM", sig)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SIGNAL_TERM")
+	}
+
+	fakeProc.mu.Lock()
+	streamCount := len(fakeProc.streamRequests)
+	getProcCount := fakeProc.getProcessCalls
+	fakeProc.mu.Unlock()
+	if streamCount != 1 {
+		t.Errorf("streamRequests = %d, want 1", streamCount)
+	}
+	if getProcCount != 0 {
+		t.Errorf("getProcessCalls = %d, want 0", getProcCount)
 	}
 }
 

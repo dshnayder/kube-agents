@@ -746,9 +746,16 @@ func (b *Bridge) axTurn(run *taskRun, taskCtx context.Context, sessionID, prompt
 			b.finalizeAPIError(run, taskCtx, err, turn)
 			return "", false
 		}
+		scrubbedErr := tail(scrubAnswer(run, err.Error()), apiBodyTailBytes)
+		b.cfg.Logger.Error("AX turn failed",
+			"task", run.origin.TaskID,
+			"session", sessionID,
+			"turn", turn,
+			"duration", took,
+			"err", scrubbedErr)
 		b.publishTurnUsage(run, &apiChatResponse{}, took)
 		b.finalize(run, lib.StateFailed, fmt.Sprintf("reason: hermes-ax-failed - session: %s%s; error: %s",
-			sessionID, turnNote(turn), tail(scrubAnswer(run, err.Error()), apiBodyTailBytes)), nil)
+			sessionID, turnNote(turn), scrubbedErr), nil)
 		return "", false
 	}
 	if len(rawAnswer) > b.responseCap {
