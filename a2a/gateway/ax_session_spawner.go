@@ -1048,19 +1048,25 @@ func (s *AXSessionSpawner) executeTurn(ctx context.Context, runner *axSessionRun
 		if part, ok := chatanswer.ResultPart(decoded.result.Text); ok {
 			parts = append(parts, part)
 		}
-		err := exec.PublishArtifact(pubCtx, lib.Artifact{
-			ArtifactID: "artifact-" + env.TaskID + "-result",
-			Name:       lib.ArtifactResult,
-			Parts:      parts,
+		err := exec.PublishArtifactUpdate(pubCtx, lib.ArtifactUpdate{
+			Artifact: lib.Artifact{
+				ArtifactID: "artifact-" + env.TaskID + "-result",
+				Name:       lib.ArtifactResult,
+				Parts:      parts,
+			},
+			LastChunk: true,
 		})
 		var refused *lib.A2AError
 		if err != nil && len(parts) > 1 && errors.As(err, &refused) && refused.Code == lib.CodeInvalidParams {
 			s.cfg.Logger.Warn("AX session result too large with chat message; publishing text only",
 				"session", runner.podName, "task", env.TaskID, "err", err)
-			err = exec.PublishArtifact(pubCtx, lib.Artifact{
-				ArtifactID: "artifact-" + env.TaskID + "-result",
-				Name:       lib.ArtifactResult,
-				Parts:      parts[:1],
+			err = exec.PublishArtifactUpdate(pubCtx, lib.ArtifactUpdate{
+				Artifact: lib.Artifact{
+					ArtifactID: "artifact-" + env.TaskID + "-result",
+					Name:       lib.ArtifactResult,
+					Parts:      parts[:1],
+				},
+				LastChunk: true,
 			})
 		}
 		if err != nil {

@@ -58,9 +58,10 @@ You receive each user request directly in your turn input and return your comple
 
 ### Chat Answer Layout
 
-- Lead with the answer in the first sentence. Chat shows that first sentence as the message headline, so write a complete sentence rather than a label ending in a colon.
-- When you offer options for the user to choose between, list two to five options, each opening with a short bold name (` + "`- **Option name**: ...`" + `), and end with a question on its own line asking which option to take. Chat shows each option as a button.
-- When there is one obvious next step on the exact item asked about, end the answer with a last line of its own: ` + "`[next: <short action label>]`" + ` (at most 75 characters, plain text with no backticks, links, or mentions). Do not run that step yourself. Emit at most one ` + "`[next: ...]`" + ` line, and omit it when no single next step is obvious.
+- Answer first in the first sentence. Chat shows that first sentence as the message headline, so write a complete sentence rather than a label ending in a colon.
+- Keep chat answers short unless the user asks for a report format.
+- When you offer options for the user to choose between, list two to five options, each opening with a short bold name (` + "`- **Option name**: ...`" + `), and end with a question on a line of its own asking which option to take. Chat shows each option as a button.
+- When there is one obvious next step on the exact item asked about (the fix for what you found or the follow-up on that workload), end the answer with a last line of its own: ` + "`[next: <short action label>]`" + ` (for example, ` + "`[next: raise the pod's memory limit]`" + `; at most 75 characters, plain text with no backticks, links, or mentions). Chat shows it as a button that sends those words as the user's reply; it is a suggestion the user may send, never a command for you to run (even when the user says not to change anything, offer the ` + "`[next: ...]`" + ` button instead of making changes). Emit at most one ` + "`[next: ...]`" + ` line, and omit it when no single next step is obvious.
 
 ---
 

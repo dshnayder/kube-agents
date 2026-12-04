@@ -65,11 +65,15 @@ func (x *TaskExecution) StatusEnvelope(state TaskState, final bool, opts ...Enve
 
 // ArtifactEnvelope builds an artifact-update event for this task.
 func (x *TaskExecution) ArtifactEnvelope(a Artifact, opts ...EnvelopeOption) (*Envelope, error) {
-	payload, err := json.Marshal(ArtifactUpdate{
-		TaskID:    x.taskID,
-		ContextID: x.contextID,
-		Artifact:  a,
-	})
+	return x.ArtifactUpdateEnvelope(ArtifactUpdate{Artifact: a}, opts...)
+}
+
+// ArtifactUpdateEnvelope builds an artifact-update event from an ArtifactUpdate
+// value, setting TaskID and ContextID from the execution.
+func (x *TaskExecution) ArtifactUpdateEnvelope(u ArtifactUpdate, opts ...EnvelopeOption) (*Envelope, error) {
+	u.TaskID = x.taskID
+	u.ContextID = x.contextID
+	payload, err := json.Marshal(u)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +94,16 @@ func (x *TaskExecution) PublishStatus(ctx context.Context, state TaskState, fina
 // events subject.
 func (x *TaskExecution) PublishArtifact(ctx context.Context, a Artifact, opts ...EnvelopeOption) error {
 	env, err := x.ArtifactEnvelope(a, opts...)
+	if err != nil {
+		return err
+	}
+	return x.c.Publish(ctx, TaskEventsSubject(x.addressee, x.taskID), env)
+}
+
+// PublishArtifactUpdate builds and publishes an artifact-update from u on the
+// task's events subject.
+func (x *TaskExecution) PublishArtifactUpdate(ctx context.Context, u ArtifactUpdate, opts ...EnvelopeOption) error {
+	env, err := x.ArtifactUpdateEnvelope(u, opts...)
 	if err != nil {
 		return err
 	}

@@ -799,6 +799,47 @@ func TestAXSessionSpawnerChatAnswerAndModelIdentity(t *testing.T) {
 		t.Fatalf("task-next choices = %+v, want 1 next-step choice", msg3.Choices)
 	}
 
+	// Verify result artifact chunks carry LastChunk=true so chatmsg.ReadArtifact accepts the chat message.
+	js, err := jetstream.New(bus.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "TASKS")
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	for _, taskID := range []string{"task-headline", "task-choices", "task-next"} {
+		cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+			FilterSubject: lib.TaskEventsSubject(podName, taskID),
+			DeliverPolicy: jetstream.DeliverAllPolicy,
+			AckPolicy:     jetstream.AckNonePolicy,
+		})
+		if err != nil {
+			t.Fatalf("consumer %s: %v", taskID, err)
+		}
+		msgs, err := cons.Fetch(10, jetstream.FetchMaxWait(time.Second))
+		if err != nil {
+			t.Fatalf("fetch %s: %v", taskID, err)
+		}
+		var chunks []lib.ArtifactUpdate
+		for m := range msgs.Messages() {
+			var env lib.Envelope
+			if err := json.Unmarshal(m.Data(), &env); err == nil && env.Kind == lib.KindArtifactUpdate {
+				var upd lib.ArtifactUpdate
+				if err := json.Unmarshal(env.Payload, &upd); err == nil && upd.Artifact.Name == lib.ArtifactResult {
+					chunks = append(chunks, upd)
+				}
+			}
+		}
+		if len(chunks) != 1 || !chunks[0].LastChunk {
+			t.Fatalf("%s result chunks = %+v, want 1 chunk with LastChunk=true", taskID, chunks)
+		}
+		reading := chatmsg.ReadArtifact(chatmsg.Result, chunks)
+		if reading.Message == nil || len(reading.Problems) > 0 {
+			t.Fatalf("%s chatmsg.ReadArtifact = %+v, want valid chat message with no problems", taskID, reading)
+		}
+	}
+
 	// Verify [RUNTIME MODEL IDENTITY] was injected into the core-agent prompt.
 	procSrv.mu.Lock()
 	firstPrompt := procSrv.seenEnvs[0].Message
