@@ -569,3 +569,29 @@ func TestConfigFromEnvParsesAXTaskModeAndSessionTTL(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigFromEnvParsesAXInferenceCredentialURI(t *testing.T) {
+	t.Setenv("NATS_URL", unreachableNATSURL)
+	t.Setenv("POD_NAMESPACE", "kubeagents-system")
+	t.Setenv("BRIDGE_EXECUTOR", hermesbridge.ExecutorAX)
+	t.Setenv("AX_INFERENCE_CREDENTIAL_URI", "")
+
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	cfg, err := configFromEnv(log)
+	if err != nil {
+		t.Fatalf("configFromEnv unset: %v", err)
+	}
+	if cfg.AXInferenceCredentialURI != "" {
+		t.Errorf("AXInferenceCredentialURI = %q, want empty", cfg.AXInferenceCredentialURI)
+	}
+
+	const wantURI = "ate-secret://k8s.io/kubeagents-system/litellm-key/api-key"
+	t.Setenv("AX_INFERENCE_CREDENTIAL_URI", "  "+wantURI+"  ")
+	cfg, err = configFromEnv(log)
+	if err != nil {
+		t.Fatalf("configFromEnv set: %v", err)
+	}
+	if cfg.AXInferenceCredentialURI != wantURI {
+		t.Errorf("AXInferenceCredentialURI = %q, want %q", cfg.AXInferenceCredentialURI, wantURI)
+	}
+}

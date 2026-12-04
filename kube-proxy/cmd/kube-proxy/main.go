@@ -13,7 +13,14 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/gke-labs/kube-agents/a2a/axgrants"
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/proxyserver"
 	"github.com/gke-labs/kube-agents/kube-proxy/taskgate"
@@ -52,11 +59,14 @@ var version string
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	opts, err := options(os.Args[1:], os.Getenv, logger)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	opts, cleanup, err := optionsWithContext(ctx, os.Args[1:], os.Getenv, logger)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := proxyserver.Run(context.Background(), os.Args[1:], opts); err != nil {
+	defer cleanup()
+	if err := proxyserver.Run(ctx, os.Args[1:], opts); err != nil {
 		log.Fatal(startupError(err, opts))
 	}
 }
@@ -86,6 +96,12 @@ func startupError(err error, opts proxyserver.Options) error {
 // that refuses every request, no profile audience and no worker limits, so if args were misread and it serves
 // after all, it serves nothing rather than serving ungated.
 func options(args []string, getenv func(string) string, logger *slog.Logger) (proxyserver.Options, error) {
+	opts, _, err := optionsWithContext(context.Background(), args, getenv, logger)
+	return opts, err
+}
+
+func optionsWithContext(ctx context.Context, args []string, getenv func(string) string, logger *slog.Logger) (proxyserver.Options, func(), error) {
+	noop := func() {}
 	opts := proxyserver.Options{
 		Version:            version,
 		ExtraCallerHeaders: taskgate.CallerHeaders(),
@@ -93,17 +109,138 @@ func options(args []string, getenv func(string) string, logger *slog.Logger) (pr
 	cfg, err := taskgate.LoadConfig(getenv)
 	if err != nil {
 		if !asksForVersionOrHelp(args) {
-			return proxyserver.Options{}, err
+			return proxyserver.Options{}, noop, err
 		}
 		opts.Authorize = refuseAll
-		return opts, nil
+		return opts, noop, nil
 	}
+
+	cleanup := noop
+	if natsURL := strings.TrimSpace(getenv(taskgate.AXGrantNATSURLEnv)); natsURL != "" && !asksForVersionOrHelp(args) {
+		lookup, stopWatcher, err := startAXGrantWatcher(ctx, natsURL, getenv, logger)
+		if err != nil {
+			return proxyserver.Options{}, noop, err
+		}
+		cleanup = stopWatcher
+		if cfg == nil {
+			cfg = &taskgate.Config{
+				PlatformNamespace:           taskgate.ParsePlatformNamespace(getenv(taskgate.PlatformNamespaceEnv)),
+				ExtraProtectedLogNamespaces: taskgate.ParseProtectedNamespaces(getenv(taskgate.ExtraProtectedLogNamespacesEnv)),
+			}
+		}
+		cfg.AXGrantLookup = lookup
+	}
+
 	if cfg != nil {
 		opts.Authorize = taskgate.FromConfig(*cfg, logger)
-		opts.AudienceCallers = map[string][]string{cfg.ProfileAudience: cfg.WorkerUsernames()}
-		opts.CallerLimits = cfg.CallerLimits()
+		if len(cfg.Identities) > 0 {
+			opts.AudienceCallers = map[string][]string{cfg.ProfileAudience: cfg.WorkerUsernames()}
+			opts.CallerLimits = cfg.CallerLimits()
+		}
 	}
-	return opts, nil
+	return opts, cleanup, nil
+}
+
+// startAXGrantWatcher connects to NATS and watches ax-grant.> in JetStream KV.
+// It fails closed until the initial KV sync completes.
+func startAXGrantWatcher(
+	ctx context.Context,
+	natsURL string,
+	getenv func(string) string,
+	logger *slog.Logger,
+) (taskgate.AXGrantLookup, func(), error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	natsOpts := []nats.Option{
+		nats.Name("kube-proxy-ax-grants"),
+		nats.Timeout(lib.DialTimeout),
+		nats.RetryOnFailedConnect(true),
+		nats.MaxReconnects(-1),
+	}
+	if tokenFile := strings.TrimSpace(getenv(taskgate.AXGrantNATSTokenFileEnv)); tokenFile != "" {
+		tokenOpts, err := lib.KSATokenNATSOptions(tokenFile, "kube-proxy")
+		if err != nil {
+			return nil, func() {}, fmt.Errorf("kube-proxy: %s: %w", taskgate.AXGrantNATSTokenFileEnv, err)
+		}
+		natsOpts = append(natsOpts, tokenOpts...)
+	}
+	if caFile := strings.TrimSpace(getenv(taskgate.AXGrantNATSCAFileEnv)); caFile != "" {
+		natsOpts = append(natsOpts, nats.RootCAs(caFile))
+	}
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	watcher := axgrants.NewWatcher(nil)
+	var (
+		connMu sync.Mutex
+		nc     *nats.Conn
+	)
+
+	go func() {
+		const retryInterval = time.Second
+		for {
+			conn, err := nats.Connect(natsURL, natsOpts...)
+			if err == nil {
+				connMu.Lock()
+				nc = conn
+				connMu.Unlock()
+				if watchCtx.Err() != nil {
+					conn.Close()
+					return
+				}
+				for {
+					js, jsErr := jetstream.New(conn)
+					if jsErr == nil {
+						kv, kvErr := js.KeyValue(watchCtx, axgrants.DefaultKVBucket)
+						if kvErr == nil {
+							if startErr := watcher.StartWithKV(watchCtx, kv); startErr == nil {
+								logger.Info("watching AX actor grants", "bucket", axgrants.DefaultKVBucket)
+								return
+							} else {
+								jsErr = startErr
+							}
+						} else {
+							jsErr = kvErr
+						}
+					}
+					if watchCtx.Err() != nil {
+						return
+					}
+					logger.Warn("AX grants watcher failed to start; retrying", "bucket", axgrants.DefaultKVBucket, "err", jsErr)
+					timer := time.NewTimer(retryInterval)
+					select {
+					case <-watchCtx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+			}
+			if watchCtx.Err() != nil {
+				return
+			}
+			logger.Warn("failed to connect to NATS for AX grants; retrying", "err", err)
+			timer := time.NewTimer(retryInterval)
+			select {
+			case <-watchCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+
+	stop := func() {
+		cancel()
+		_ = watcher.Close()
+		connMu.Lock()
+		conn := nc
+		connMu.Unlock()
+		if conn != nil {
+			conn.Close()
+		}
+	}
+	return taskgate.NewWatcherGrantLookup(watcher), stop, nil
 }
 
 // asksForVersionOrHelp reports whether args hold the version flag, set true, or a help

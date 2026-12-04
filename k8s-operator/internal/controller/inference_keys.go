@@ -972,6 +972,15 @@ func (r *PlatformAgentReconciler) ensureInferenceKey(ctx context.Context, agent 
 	}
 	if err == nil && existing != nil {
 		if current := string(existing.Data[inferenceKeyDataKey]); wellFormedInferenceKey(current) {
+			if axModeEnabled() && existing.Labels[axCredentialLabelKey] != axCredentialLabelValue {
+				if existing.Labels == nil {
+					existing.Labels = map[string]string{}
+				}
+				existing.Labels[axCredentialLabelKey] = axCredentialLabelValue
+				if err := r.Update(ctx, existing); err != nil {
+					return "", false, err
+				}
+			}
 			return current, false, nil
 		}
 		fresh, gerr := newInferenceKey()
@@ -982,6 +991,12 @@ func (r *PlatformAgentReconciler) ensureInferenceKey(ctx context.Context, agent 
 			existing.Data = map[string][]byte{}
 		}
 		existing.Data[inferenceKeyDataKey] = []byte(fresh)
+		if axModeEnabled() {
+			if existing.Labels == nil {
+				existing.Labels = map[string]string{}
+			}
+			existing.Labels[axCredentialLabelKey] = axCredentialLabelValue
+		}
 		if err := r.Update(ctx, existing); err != nil {
 			return "", false, err
 		}
@@ -994,6 +1009,9 @@ func (r *PlatformAgentReconciler) ensureInferenceKey(ctx context.Context, agent 
 	}
 	labels := a2aLabels(agent, inferenceKeyComponent)
 	labels[inferenceKeyClassLabel] = c.name
+	if axModeEnabled() {
+		labels[axCredentialLabelKey] = axCredentialLabelValue
+	}
 	secret := &corev1.Secret{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
 		ObjectMeta: metav1.ObjectMeta{Name: c.secret.Name, Namespace: c.secret.Namespace, Labels: labels},

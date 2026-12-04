@@ -186,6 +186,11 @@ type Config struct {
 	// PlatformNamespace is the platform namespace, for the log read rule (checkLogRead).
 	// With none, every worker log read is refused.
 	PlatformNamespace string
+	// ExtraProtectedLogNamespaces lists extra control-plane namespaces where pods/log
+	// reads are refused for profile workers and AX actors.
+	ExtraProtectedLogNamespaces []string
+	// AXGrantLookup enforces active AX actor_uid turn grants when non-nil.
+	AXGrantLookup AXGrantLookup
 }
 
 // CallerLimits is the k8sapiproxy.Config.CallerLimits of a proxy with this gate. A caller
@@ -250,8 +255,15 @@ func LoadConfig(getenv func(string) string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s is malformed: %w", IdentitiesEnv, err)
 	}
+	extraProtected := ParseProtectedNamespaces(getenv(ExtraProtectedLogNamespacesEnv))
 	if len(identities) == 0 {
-		return nil, nil
+		if len(extraProtected) == 0 {
+			return nil, nil
+		}
+		return &Config{
+			PlatformNamespace:           ParsePlatformNamespace(getenv(PlatformNamespaceEnv)),
+			ExtraProtectedLogNamespaces: extraProtected,
+		}, nil
 	}
 	keys, err := ParseSigningKeys(getenv(SigningKeysEnv))
 	if err != nil {
@@ -288,7 +300,8 @@ func LoadConfig(getenv func(string) string) (*Config, error) {
 		WorkerLimits:    limits,
 		// Unset or malformed, it is not a startup error: the rule refuses each worker
 		// log read then, and no other request is refused for it.
-		PlatformNamespace: ParsePlatformNamespace(getenv(PlatformNamespaceEnv)),
+		PlatformNamespace:           ParsePlatformNamespace(getenv(PlatformNamespaceEnv)),
+		ExtraProtectedLogNamespaces: extraProtected,
 	}, nil
 }
 
@@ -363,10 +376,10 @@ func FromConfig(cfg Config, logger *slog.Logger) func(k8sapiproxy.AuthorizeAttri
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if len(cfg.SigningKeys) == 0 {
+	if len(cfg.Identities) > 0 && len(cfg.SigningKeys) == 0 {
 		logger.Warn(noKeysWarning, logKeyEnv, SigningKeysEnv)
 	}
-	if cfg.PlatformNamespace == "" {
+	if cfg.PlatformNamespace == "" && (len(cfg.Identities) > 0 || len(cfg.ExtraProtectedLogNamespaces) > 0 || cfg.AXGrantLookup != nil) {
 		logger.Warn(noPlatformNamespaceWarning, logKeyEnv, PlatformNamespaceEnv)
 	}
 	return New(cfg, logger, time.Now)
@@ -431,6 +444,18 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 	}
 	identity, worker := g.cfg.Identities[attrs.Caller.Username]
 	if !worker {
+		if isAXActorCaller(attrs.Caller) {
+			if g.cfg.AXGrantLookup != nil {
+				if err := checkAXGrant(attrs, g.cfg.AXGrantLookup, g.now()); err != nil {
+					return err
+				}
+			}
+			if len(g.cfg.ExtraProtectedLogNamespaces) > 0 || g.cfg.AXGrantLookup != nil {
+				if err := checkAXLogRead(attrs, g.cfg.PlatformNamespace, g.cfg.ExtraProtectedLogNamespaces); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
 	}
 
@@ -475,7 +500,7 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 	if target != attrs.ClusterID {
 		return refuseTarget("the task credential confines task %s to %s; the request addresses %q (jti %s)", claims.Task, target, attrs.ClusterID, claims.ID)
 	}
-	if err := checkLogRead(attrs, g.cfg.PlatformNamespace); err != nil {
+	if err := checkLogRead(attrs, g.cfg.PlatformNamespace, g.cfg.ExtraProtectedLogNamespaces); err != nil {
 		return err
 	}
 

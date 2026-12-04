@@ -7,6 +7,7 @@ toolchain go1.27.3
 require (
 	github.com/gke-labs/kube-agents/a2a v0.0.0
 	github.com/gke-labs/kube-agents/k8s-api-proxy v0.0.0
+	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.4.17
 	k8s.io/api v0.38.0-beta.0
 	k8s.io/client-go v0.38.0-beta.0
@@ -35,7 +36,6 @@ require (
 	github.com/klauspost/compress v1.20.4 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/nats-io/jwt/v2 v2.8.3 // indirect
-	github.com/nats-io/nats.go v1.56.0 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect
 	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/prometheus/client_golang v1.25.0 // indirect

@@ -284,9 +284,10 @@ type Config struct {
 	AXAgentImage       string
 	AXTaskCPU          string
 	AXTaskMemory       string
-	AXOIDCIssuerURL    string
-	AXOIDCCAFile       string
-	PlatformAgentName  string
+	AXOIDCIssuerURL          string
+	AXOIDCCAFile             string
+	AXInferenceCredentialURI string
+	PlatformAgentName        string
 	PodNamespace       string
 	GKEProjectID       string
 	GKEClusterName     string

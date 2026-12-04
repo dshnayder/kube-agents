@@ -1290,7 +1290,10 @@ func bridgeIdentity() a2aIdentity {
 	// and an outcome it forged on a tapped row; it cannot ask for a tap.
 	publish = append(publish, a2aBoardReplySubjects)
 	if axModeEnabled() {
-		publish = append(publish, "$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-history.>")
+		publish = append(publish,
+			"$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-history.>",
+			"$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-grant.>",
+		)
 	}
 
 	return a2aIdentity{

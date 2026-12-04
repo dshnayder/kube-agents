@@ -147,6 +147,8 @@ GOOGLE_CHAT_DISCOVERY_VERSION = "v1"
 # namespace of a profile caller's own ServiceAccount (the profile namespace) it
 # is what a profile task's log read leaves out (withheld_log_namespaces).
 PLATFORM_NAMESPACE_ENV = "KUBE_DEFAULT_NAMESPACE"
+# Comma-separated DNS-1123 namespaces whose container logs are also withheld.
+EXTRA_PROTECTED_LOG_NAMESPACES_ENV = "CREDENTIAL_PROXY_EXTRA_PROTECTED_LOG_NAMESPACES"
 # A ServiceAccount's user name is `system:serviceaccount:<namespace>:<name>`.
 SERVICE_ACCOUNT_USER_PREFIX = "system:serviceaccount:"
 SERVICE_ACCOUNT_USER_SEPARATOR = ":"
@@ -3257,37 +3259,98 @@ def profile_api_relay_refusal(
     return None
 
 
-def withheld_log_namespaces(workload: str, environ: Mapping[str, str]) -> frozenset[str] | None:
-    """The namespaces whose container logs a profile task's log read leaves out:
-    the profile namespace and the platform namespace. None when the broker can't
-    name both, and then the read is refused.
+def _extra_protected_log_namespaces(environ: Mapping[str, str]) -> tuple[str, ...]:
+    """Return valid DNS-1123 namespace names from EXTRA_PROTECTED_LOG_NAMESPACES_ENV."""
+    raw = environ.get(EXTRA_PROTECTED_LOG_NAMESPACES_ENV, "")
+    if not raw.strip():
+        return ()
+    names: list[str] = []
+    for part in raw.split(","):
+        name = part.strip()
+        if name and NAMESPACE_NAME_RE.fullmatch(name):
+            names.append(name)
+    return tuple(names)
 
-    The profile namespace is the namespace of the caller's attested
-    ServiceAccount (``workload``); the platform namespace is the one the
-    operator renders as PLATFORM_NAMESPACE_ENV.
+
+def _is_truthy_env(value: str | None) -> bool:
+    """Return True when an environment variable carries an enabled flag value."""
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def should_withhold_logs(principal: Any, environ: Mapping[str, str]) -> bool:
+    """Return True when log reads for ``principal`` must omit protected namespaces."""
+    if principal is None:
+        return False
+    if getattr(principal, "role", "") == CALLER_ROLE_PROFILE:
+        return True
+    if getattr(principal, "auth_source", "") == "oidc":
+        if environ.get(EXTRA_PROTECTED_LOG_NAMESPACES_ENV, "").strip():
+            return True
+        if _is_truthy_env(environ.get(AX_GRANTS_ENFORCE_ENV)):
+            return True
+    return False
+
+
+def _is_oidc_subject_workload(workload: str, environ: Mapping[str, str]) -> bool:
+    """Return True when ``workload`` is a non-ServiceAccount OIDC subject."""
+    if not workload or workload.startswith(SERVICE_ACCOUNT_USER_PREFIX):
+        return False
+    required_prefix = environ.get(OIDC_REQUIRED_SUB_PREFIX_ENV, "").strip()
+    if required_prefix:
+        return workload.startswith(required_prefix)
+    parts = workload.split("/")
+    return len(parts) >= 2 and all(part.strip() for part in parts)
+
+
+def withheld_log_namespaces(
+    workload: str,
+    environ: Mapping[str, str],
+    *,
+    auth_source: str = "",
+) -> frozenset[str] | None:
+    """Return the namespaces whose container logs a caller must not read.
+
+    For a ServiceAccount workload, this returns the profile namespace, the
+    platform namespace, and valid namespaces from
+    EXTRA_PROTECTED_LOG_NAMESPACES_ENV. For an OIDC workload, this returns the
+    platform namespace and valid namespaces from
+    EXTRA_PROTECTED_LOG_NAMESPACES_ENV. Returns None when a required namespace
+    is missing or invalid so callers fail closed.
     """
-    if not workload.startswith(SERVICE_ACCOUNT_USER_PREFIX):
-        return None
-    parts = workload[len(SERVICE_ACCOUNT_USER_PREFIX):].split(SERVICE_ACCOUNT_USER_SEPARATOR)
-    if len(parts) != SERVICE_ACCOUNT_USER_PARTS:
-        return None
-    names = (parts[0], environ.get(PLATFORM_NAMESPACE_ENV, "").strip())
-    if not all(NAMESPACE_NAME_RE.fullmatch(name) for name in names):
-        return None
-    return frozenset(names)
+    extra = _extra_protected_log_namespaces(environ)
+    platform_ns = environ.get(PLATFORM_NAMESPACE_ENV, "").strip()
+    if workload.startswith(SERVICE_ACCOUNT_USER_PREFIX):
+        parts = workload[len(SERVICE_ACCOUNT_USER_PREFIX):].split(SERVICE_ACCOUNT_USER_SEPARATOR)
+        if len(parts) != SERVICE_ACCOUNT_USER_PARTS:
+            return None
+        names = (parts[0], platform_ns)
+        if not all(NAMESPACE_NAME_RE.fullmatch(name) for name in names):
+            return None
+        return frozenset((*names, *extra))
+    if auth_source == "oidc" or _is_oidc_subject_workload(workload, environ):
+        if not NAMESPACE_NAME_RE.fullmatch(platform_ns):
+            return None
+        return frozenset((platform_ns, *extra))
+    return None
 
 
-def withhold_own_logs(argv: list[str], workload: str, environ: Mapping[str, str]) -> list[str]:
-    """A profile caller's argv held to the log read rule, or ConfinementRefusal.
+def withhold_own_logs(
+    argv: list[str],
+    workload: str,
+    environ: Mapping[str, str],
+    *,
+    auth_source: str = "",
+) -> list[str]:
+    """A caller's argv held to the log read rule, or ConfinementRefusal.
 
-    A log read by the profile role does not return the container logs of the
-    profile namespace or of the platform namespace, on each route that gives
-    the role one: a ``logging read`` gets the clause that leaves them out
+    A log read by a confined caller does not return the container logs of
+    protected namespaces, on each route that gives the caller one: a
+    ``logging read`` gets the clause that leaves them out
     (cluster_metadata_scope.without_namespace_logs), and a ``kubectl logs``
     there is refused (task_confinement.check_log_namespaces). Each other
     command comes back as it was.
     """
-    namespaces = withheld_log_namespaces(workload, environ)
+    namespaces = withheld_log_namespaces(workload, environ, auth_source=auth_source)
     task_confinement.check_log_namespaces(argv, namespaces)
     try:
         return cluster_metadata_scope.without_namespace_logs(argv, namespaces)
@@ -6512,6 +6575,8 @@ class Principal:
     # and its target as a cluster triple; None without one.
     task: Any = None
     task_target: ClusterTarget | None = None
+    # Verified active AX task grant returned by AXActiveGrantGate; None when unset.
+    ax_grant: Mapping[str, Any] | None = None
 
     def describe(self) -> str:
         # The pod is deliberately NOT here. This string is the `principal`
@@ -8507,6 +8572,242 @@ def build_session_gate(
     if gate.lifetime_problem is not None:
         LOGGER.error("%s; every session credential is refused", gate.lifetime_problem)
     return gate
+
+
+# Enable out-of-sandbox AX active grant enforcement for OIDC callers.
+AX_GRANTS_ENFORCE_ENV = "CREDENTIAL_PROXY_AX_GRANTS_ENFORCE"
+# Override Unix socket path for AX active grant queries.
+AX_GRANTS_SOCKET_ENV = "CREDENTIAL_PROXY_AX_GRANTS_SOCKET"
+AX_GRANTS_TIMEOUT_SECONDS = SESSION_REVOCATIONS_TIMEOUT_SECONDS
+AX_GRANTS_MAX_ANSWER_BYTES = SESSION_REVOCATIONS_MAX_ANSWER_BYTES
+AX_GRANTS_MAX_REASON_CHARS = SESSION_REVOCATIONS_MAX_REASON_CHARS
+RULE_AX_GRANT = "caller.ax-grant"
+
+_GKE_CLUSTER_PATH_RE = re.compile(
+    r"(?:^|/)projects/([^/]+)/(?:locations|zones)/([^/]+)/clusters/([^/?#]+)"
+)
+
+
+class AXGrantRefused(Exception):
+    """Raised when an OIDC caller fails the AX active grant check."""
+
+
+def check_ax_grant(path: str, uid: str, timeout: float = AX_GRANTS_TIMEOUT_SECONDS) -> dict[str, Any]:
+    """Query the AX grant socket for ``uid`` and return the active grant dict.
+
+    Refuses with AXGrantRefused on missing UID, socket error, timeout, non-200
+    status, invalid JSON, ``ok != True``, or missing grant object.
+    """
+    uid_clean = (uid or "").strip()
+    if not uid_clean:
+        raise AXGrantRefused("the OIDC principal carries no UID")
+    query = urllib.parse.urlencode({"uid": uid_clean})
+    connection = _UnixHTTPConnection(path, timeout)
+    try:
+        connection.request("GET", "/ax-grant?" + query)
+        response = connection.getresponse()
+        status = response.status
+        body = response.read(AX_GRANTS_MAX_ANSWER_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001 - any failure refuses the request
+        raise AXGrantRefused(
+            f"the AX active grant check did not answer ({type(exc).__name__})"
+        ) from exc
+    finally:
+        connection.close()
+    reason = ""
+    try:
+        answer = json.loads(body) if len(body) <= AX_GRANTS_MAX_ANSWER_BYTES else None
+    except ValueError:
+        answer = None
+    if isinstance(answer, dict) and isinstance(answer.get("reason"), str):
+        reason = answer["reason"][:AX_GRANTS_MAX_REASON_CHARS]
+    if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True:
+        detail = f": {reason}" if reason else f" (status {status})"
+        raise AXGrantRefused(f"no active AX task grant for actor{detail}")
+    grant = answer.get("grant")
+    if not isinstance(grant, dict):
+        raise AXGrantRefused("the AX active grant response carried no grant object")
+    return grant
+
+
+def _parse_cluster_spec(spec: str) -> tuple[ClusterTarget | None, str]:
+    """Parse a GKE context, resource path, or bare cluster name."""
+    cleaned = spec.strip()
+    if not cleaned:
+        return None, ""
+    gke_target = parse_gke_context(cleaned)
+    if gke_target is not None:
+        return gke_target, gke_target.cluster
+    match = _GKE_CLUSTER_PATH_RE.search(cleaned)
+    if match:
+        project, location, cluster = match.group(1), match.group(2), match.group(3)
+        return ClusterTarget(project=project, location=location, cluster=cluster), cluster
+    return None, cleaned
+
+
+def _cluster_matches_grant(
+    grant_target_raw: str,
+    requested_raw: str,
+    *,
+    requested_project: str = "",
+    requested_location: str = "",
+) -> bool:
+    """Return True when ``requested_raw`` matches ``grant_target_raw``."""
+    grant_ct, grant_name = _parse_cluster_spec(grant_target_raw)
+    req_ct, req_name = _parse_cluster_spec(requested_raw)
+    if not grant_name or not req_name:
+        return True
+    if grant_ct is not None and req_ct is not None:
+        return (
+            grant_ct.project == req_ct.project
+            and grant_ct.location == req_ct.location
+            and grant_ct.cluster == req_ct.cluster
+        )
+    if req_name != grant_name:
+        return False
+    if grant_ct is not None:
+        if requested_project and requested_project != grant_ct.project:
+            return False
+        if requested_location and requested_location != grant_ct.location:
+            return False
+    return True
+
+
+class AXActiveGrantGate:
+    """Verify an OIDC caller's active AX task grant over the Unix socket."""
+
+    def __init__(
+        self,
+        socket_path: str = SESSION_REVOCATIONS_SOCKET,
+        timeout: float = AX_GRANTS_TIMEOUT_SECONDS,
+    ) -> None:
+        self.socket_path = socket_path
+        self.timeout = timeout
+
+    def admit(self, principal: Principal, requested_cluster: str | None = None) -> Principal:
+        """Verify the active AX grant for ``principal`` or raise AXGrantRefused."""
+        grant = check_ax_grant(self.socket_path, principal.uid, self.timeout)
+        if requested_cluster:
+            self.check_cluster(grant, requested_cluster)
+        return replace(principal, ax_grant=grant)
+
+    @staticmethod
+    def check_cluster(
+        grant: Mapping[str, Any],
+        requested_cluster: str,
+        *,
+        requested_project: str = "",
+        requested_location: str = "",
+    ) -> None:
+        """Raise AXGrantRefused when ``grant`` binds a different GKE cluster."""
+        grant_target = grant.get("target_cluster")
+        if not isinstance(grant_target, str) or not grant_target.strip():
+            return
+        if not requested_cluster or not requested_cluster.strip():
+            return
+        if not _cluster_matches_grant(
+            grant_target,
+            requested_cluster,
+            requested_project=requested_project,
+            requested_location=requested_location,
+        ):
+            raise AXGrantRefused(
+                f"request targets cluster {requested_cluster.strip()!r}, "
+                f"but the active AX grant is scoped to {grant_target.strip()!r}"
+            )
+
+    @staticmethod
+    def check_exec_target(
+        grant: Mapping[str, Any],
+        argv: list[str],
+        kubeconfig_context: str | None,
+    ) -> None:
+        """Raise AXGrantRefused when an exec command targets another GKE cluster."""
+        grant_target = grant.get("target_cluster")
+        if not isinstance(grant_target, str) or not grant_target.strip():
+            return
+        if kubeconfig_context and kubeconfig_context.strip():
+            AXActiveGrantGate.check_cluster(grant, kubeconfig_context)
+        if not argv:
+            return
+        exe = os.path.basename(argv[0])
+        if exe == "kubectl":
+            idx = 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok == "--":
+                    break
+                if tok in {"--context", "--kubeconfig"} and idx + 1 < len(argv):
+                    AXActiveGrantGate.check_cluster(grant, argv[idx + 1])
+                    idx += 2
+                    continue
+                if tok.startswith("--context="):
+                    AXActiveGrantGate.check_cluster(grant, tok.split("=", 1)[1])
+                elif tok.startswith("--kubeconfig="):
+                    AXActiveGrantGate.check_cluster(grant, tok.split("=", 1)[1])
+                idx += 1
+        elif exe == "gcloud":
+            req_project = ""
+            req_location = ""
+            clusters: list[str] = []
+            positionals: list[str] = []
+            idx = 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok == "--":
+                    break
+                if tok in {"--project", "--location", "--region", "--zone", "-z", "--cluster"} and idx + 1 < len(argv):
+                    val = argv[idx + 1]
+                    if tok == "--project":
+                        req_project = val
+                    elif tok == "--cluster":
+                        clusters.append(val)
+                    else:
+                        req_location = val
+                    idx += 2
+                    continue
+                if tok.startswith("--project="):
+                    req_project = tok.split("=", 1)[1]
+                elif tok.startswith("--cluster="):
+                    clusters.append(tok.split("=", 1)[1])
+                elif tok.startswith(("--location=", "--region=", "--zone=")):
+                    req_location = tok.split("=", 1)[1]
+                elif not tok.startswith("-"):
+                    positionals.append(tok)
+                idx += 1
+            pos = positionals[1:] if positionals and positionals[0] in {"alpha", "beta"} else positionals
+            if (
+                len(pos) >= 4
+                and pos[0] == "container"
+                and pos[1] == "clusters"
+                and pos[2] != "list"
+            ):
+                clusters.append(pos[3])
+            for cluster in clusters:
+                AXActiveGrantGate.check_cluster(
+                    grant,
+                    cluster,
+                    requested_project=req_project,
+                    requested_location=req_location,
+                )
+
+    @staticmethod
+    def check_api_path(grant: Mapping[str, Any], path: str) -> None:
+        """Raise AXGrantRefused when a GCP API path targets another GKE cluster."""
+        grant_target = grant.get("target_cluster")
+        if not isinstance(grant_target, str) or not grant_target.strip():
+            return
+        if _GKE_CLUSTER_PATH_RE.search(path):
+            AXActiveGrantGate.check_cluster(grant, path)
+
+
+def build_ax_grant_gate(environ: Mapping[str, str] | None = None) -> AXActiveGrantGate | None:
+    """Build AXActiveGrantGate when CREDENTIAL_PROXY_AX_GRANTS_ENFORCE is enabled."""
+    env = os.environ if environ is None else environ
+    if not _is_truthy_env(env.get(AX_GRANTS_ENFORCE_ENV)):
+        return None
+    socket_path = env.get(AX_GRANTS_SOCKET_ENV, "").strip() or SESSION_REVOCATIONS_SOCKET
+    return AXActiveGrantGate(socket_path=socket_path)
 
 
 def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
@@ -19172,6 +19473,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # when the authenticator confers that role. None: a session caller's
     # credential header is refused, and without one it is admitted as always.
     session_gate: SessionTurnGate | None = None
+    # Active AX task grant gate for OIDC callers (build_ax_grant_gate), set by serve().
+    ax_grant_gate: AXActiveGrantGate | None = None
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -19228,6 +19531,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.principal.role == CALLER_ROLE_PROFILE and not self._admit_task(self.principal):
             return None
         if self.principal.role == CALLER_ROLE_SESSION and not self._admit_session(self.principal):
+            return None
+        if self.principal.auth_source == "oidc" and not self._admit_ax_grant(self.principal):
             return None
         return self.principal
 
@@ -19356,6 +19661,34 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_TASK_CREDENTIAL,
                     "message": f"The session credential was refused: {exc}.",
+                },
+            )
+            return False
+        return True
+
+    def _admit_ax_grant(self, principal: Principal) -> bool:
+        """Verify an OIDC caller's active AX task grant, or answer 403 and return False."""
+        gate = self.ax_grant_gate
+        if gate is None:
+            gate = build_ax_grant_gate(os.environ)
+        if gate is None:
+            return True
+        try:
+            self.principal = gate.admit(principal)
+        except AXGrantRefused as exc:
+            LOGGER.warning(
+                "refused an AX OIDC caller path=%s principal=%s reason=%s",
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                _sanitize_for_logging(str(exc), max_length=256),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_AX_GRANT,
+                    "message": f"The AX active grant was refused: {exc}.",
                 },
             )
             return False
@@ -20321,6 +20654,56 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, count)
                     return
+        elif should_withhold_logs(principal, os.environ):
+            try:
+                argv = withhold_own_logs(
+                    argv,
+                    principal.workload,
+                    os.environ,
+                    auth_source=principal.auth_source,
+                )
+            except task_confinement.ConfinementRefusal as exc:
+                LOGGER.warning(
+                    "log read blocked request_id=%s principal=%s rule=%s reason=%s",
+                    request_id,
+                    principal_label,
+                    exc.rule,
+                    _sanitize_for_logging(str(exc), max_length=256),
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=exc.rule),
+                )
+                count(TOOL_STATUS_BLOCKED)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": "blocked",
+                        "code": "SECURITY_POLICY_BLOCKED",
+                        "rule": exc.rule,
+                        "message": f"{exc}.",
+                    },
+                )
+                return
+        if principal.ax_grant is not None:
+            try:
+                AXActiveGrantGate.check_exec_target(principal.ax_grant, argv, kubeconfig_context)
+            except AXGrantRefused as exc:
+                LOGGER.warning(
+                    "command outside AX grant cluster request_id=%s principal=%s reason=%s",
+                    request_id,
+                    principal_label,
+                    _sanitize_for_logging(str(exc), max_length=256),
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_AX_GRANT),
+                )
+                count(TOOL_STATUS_BLOCKED)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": "blocked",
+                        "code": "SECURITY_POLICY_BLOCKED",
+                        "rule": RULE_AX_GRANT,
+                        "message": f"{exc}.",
+                    },
+                )
+                return
         # The scope role's whole surface: five lookups, each on an argument
         # scope.json declares or an earlier lookup returned, and the clusters
         # list also on the management project (scope_policy).
@@ -20951,6 +21334,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        if principal is not None and principal.ax_grant is not None:
+            try:
+                AXActiveGrantGate.check_api_path(principal.ax_grant, path)
+            except AXGrantRefused as exc:
+                LOGGER.warning(
+                    API_RELAY_BLOCKED_LOG, request_id, RULE_AX_GRANT,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_AX_GRANT),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": RULE_AX_GRANT,
+                        "message": f"{exc}.",
+                    },
+                )
+                return
         if resource:
             # Before the upstream call, so each verdict of this request follows a
             # line that names what the body reads: a read that fails after the
@@ -21180,7 +21581,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return None
         exclusions = getattr(self, "exclusions", None)
         principal = self.principal
-        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and getattr(principal, "role", "") == CALLER_ROLE_PROFILE:
+        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and should_withhold_logs(principal, os.environ):
             # A profile caller's read also leaves out the container logs of the
             # profile namespace and of the platform namespace, as its `gcloud
             # logging read` does (withhold_own_logs), whether or not the install
@@ -21189,7 +21590,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 parsed[api_policy.LOGGING_FILTER] = cluster_metadata_scope.filter_without_namespace_logs(
                     parsed.get(api_policy.LOGGING_FILTER, ""),
                     exclusions,
-                    withheld_log_namespaces(principal.workload, os.environ),
+                    withheld_log_namespaces(
+                        principal.workload,
+                        os.environ,
+                        auth_source=principal.auth_source,
+                    ),
                 )
             except cluster_metadata_scope.WithheldLogs as exc:
                 LOGGER.warning(
@@ -23719,6 +24124,7 @@ def serve(args: argparse.Namespace) -> None:
     if profile_source is not None and profile_source.reports_generation:
         CredentialProxyHandler.metrics.set_profile_gate_reader(profile_source.reading)
     CredentialProxyHandler.session_gate = build_session_gate(CredentialProxyHandler.authenticator)
+    CredentialProxyHandler.ax_grant_gate = build_ax_grant_gate()
     if getattr(args, "unix_socket", "") and getattr(CredentialProxyHandler.authenticator, "pod_binding", None) is not None:
         # Read once, before the listener exists: the socket's peer header is
         # believed from this pid alone (EnvoyPeerCheck).

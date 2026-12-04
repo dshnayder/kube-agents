@@ -39,32 +39,47 @@ const (
 	axAgentGatewayNameEnvVar = "AX_AGENT_GATEWAY_NAME"
 	axTaskCPUEnvVar          = "AX_TASK_CPU"
 	axTaskMemoryEnvVar       = "AX_TASK_MEMORY"
-	axTaskModeEnvVar         = "AX_TASK_MODE"
-	axSessionTTLEnvVar       = "AX_SESSION_TTL"
+	axTaskModeEnvVar               = "AX_TASK_MODE"
+	axSessionTTLEnvVar             = "AX_SESSION_TTL"
+	axInferenceCredentialURIEnvVar = "AX_INFERENCE_CREDENTIAL_URI"
+
+	axCredentialLabelKey   = "ax.io/credential"
+	axCredentialLabelValue = "true"
 
 	defaultAXServerAddr     = "ax-server.ax-system.svc.cluster.local:8080"
 	defaultAtenetRouterAddr = "atenet-router.ate-system.svc.cluster.local:443"
 
-	credentialProxyOIDCIssuerURLEnv         = "CREDENTIAL_PROXY_OIDC_ISSUER_URL"
-	credentialProxyOIDCCAFileEnv            = "CREDENTIAL_PROXY_OIDC_CA_FILE"
-	credentialProxyOIDCRequiredSubPrefixEnv = "CREDENTIAL_PROXY_OIDC_REQUIRED_SUB_PREFIX"
-	credentialProxyOIDCUIDClaimEnv          = "CREDENTIAL_PROXY_OIDC_UID_CLAIM"
-	credentialProxyTLSPortEnv               = "CREDENTIAL_PROXY_TLS_PORT"
-	credentialProxyTLSCertFileEnv           = "CREDENTIAL_PROXY_TLS_CERT_FILE"
-	credentialProxyTLSPort                  = int32(8767)
-	credentialProxyTLSPortName              = "cred-proxy-tls"
+	credentialProxyOIDCIssuerURLEnv               = "CREDENTIAL_PROXY_OIDC_ISSUER_URL"
+	credentialProxyOIDCCAFileEnv                  = "CREDENTIAL_PROXY_OIDC_CA_FILE"
+	credentialProxyOIDCRequiredSubPrefixEnv       = "CREDENTIAL_PROXY_OIDC_REQUIRED_SUB_PREFIX"
+	credentialProxyOIDCUIDClaimEnv                = "CREDENTIAL_PROXY_OIDC_UID_CLAIM"
+	credentialProxyTLSPortEnv                     = "CREDENTIAL_PROXY_TLS_PORT"
+	credentialProxyTLSCertFileEnv                 = "CREDENTIAL_PROXY_TLS_CERT_FILE"
+	credentialProxyExtraProtectedLogNamespacesEnv = "CREDENTIAL_PROXY_EXTRA_PROTECTED_LOG_NAMESPACES"
+	credentialProxyAXGrantsEnforceEnv             = "CREDENTIAL_PROXY_AX_GRANTS_ENFORCE"
+	credentialProxyAXGrantsSocketEnv              = "CREDENTIAL_PROXY_AX_GRANTS_SOCKET"
+	a2aAXGrantsEnabledEnv                         = "A2A_AX_GRANTS_ENABLED"
+	axSessionRevocationsSocketPath                = "/var/run/credential-proxy/session-revocations.sock"
+	credentialProxyTLSPort                        = int32(8767)
+	credentialProxyTLSPortName                    = "cred-proxy-tls"
 
-	kubeProxyAuthModeEnv             = "KUBE_PROXY_AUTH_MODE"
-	kubeProxyJWTIssuerEnv            = "KUBE_PROXY_JWT_ISSUER"
-	kubeProxyJWTAudiencesEnv         = "KUBE_PROXY_JWT_AUDIENCES"
-	kubeProxyJWTCAFileEnv            = "KUBE_PROXY_JWT_CA_FILE"
-	kubeProxyJWTRequiredSubPrefixEnv = "KUBE_PROXY_JWT_REQUIRED_SUB_PREFIX"
-	kubeProxyJWTPartitionClaimEnv    = "KUBE_PROXY_JWT_PARTITION_CLAIM"
-	kubeProxyJWTUIDClaimEnv          = "KUBE_PROXY_JWT_UID_CLAIM"
-	kubeProxyJWTAllowedPartitionsEnv = "KUBE_PROXY_JWT_ALLOWED_PARTITIONS"
-	kubeProxyPartitionByCallerEnv    = "KUBE_PROXY_PARTITION_BY_CALLER"
-	axKubeProxyAuthMode              = "jwt,token-review"
-	axKubeProxyPartitionByCaller     = "partition"
+	kubeProxyAuthModeEnv                    = "KUBE_PROXY_AUTH_MODE"
+	kubeProxyJWTIssuerEnv                   = "KUBE_PROXY_JWT_ISSUER"
+	kubeProxyJWTAudiencesEnv                = "KUBE_PROXY_JWT_AUDIENCES"
+	kubeProxyJWTCAFileEnv                   = "KUBE_PROXY_JWT_CA_FILE"
+	kubeProxyJWTRequiredSubPrefixEnv        = "KUBE_PROXY_JWT_REQUIRED_SUB_PREFIX"
+	kubeProxyJWTPartitionClaimEnv           = "KUBE_PROXY_JWT_PARTITION_CLAIM"
+	kubeProxyJWTUIDClaimEnv                 = "KUBE_PROXY_JWT_UID_CLAIM"
+	kubeProxyJWTAllowedPartitionsEnv        = "KUBE_PROXY_JWT_ALLOWED_PARTITIONS"
+	kubeProxyPartitionByCallerEnv           = "KUBE_PROXY_PARTITION_BY_CALLER"
+	kubeProxyExtraProtectedLogNamespacesEnv = "KUBE_PROXY_EXTRA_PROTECTED_LOG_NAMESPACES"
+	kubeProxyAXGrantNATSURLEnv              = "KUBE_PROXY_AX_GRANT_NATS_URL"
+	kubeProxyAXGrantNATSTokenFileEnv        = "KUBE_PROXY_AX_GRANT_NATS_TOKEN_FILE" // #nosec G101 -- Environment variable name, not hardcoded credentials
+	kubeProxyAXGrantNATSCAFileEnv           = "KUBE_PROXY_AX_GRANT_NATS_CA_FILE"
+	axKubeProxyAuthMode                     = "jwt,token-review"
+	axKubeProxyPartitionByCaller            = "partition"
+	a2aKubeProxyBusUser                     = "kube-proxy"
+	axExtraProtectedLogNamespaces           = axSystemNamespace + "," + ateSystemNamespace
 
 	axOIDCIssuerURL            = "https://idp.ate-system.svc"
 	axOIDCRequiredSubPrefix    = "actor/"
@@ -165,6 +180,19 @@ func resolveAXAgentImage(agentImage string) string {
 		return v
 	}
 	return deriveImageFromOperator(agentImage, "ax-kube-agent")
+}
+
+// axInferenceCredentialURI returns the ate-secret URI for AX inference key injection.
+// Setting AX_INFERENCE_CREDENTIAL_URI to "off" or "none" disables injection.
+func axInferenceCredentialURI(agent *agentv1alpha1.PlatformAgent) string {
+	if v := strings.TrimSpace(os.Getenv(axInferenceCredentialURIEnvVar)); v != "" {
+		if strings.EqualFold(v, "off") || strings.EqualFold(v, "none") {
+			return ""
+		}
+		return v
+	}
+	return fmt.Sprintf("ate-secret://k8s.io/%s/%s/%s-inference-key-%s/%s",
+		axDefaultAtespace, agent.Namespace, agent.Name, inferenceKeyClassAgent, inferenceKeyDataKey)
 }
 
 func a2aSandboxBrokerName(agent *agentv1alpha1.PlatformAgent) string {
@@ -280,6 +308,7 @@ func buildAXGatewayBridgeContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 		{Name: "AX_DEFAULT_TASK", Value: agent.Name},
 		{Name: axTaskModeEnvVar, Value: axTaskMode()},
 		{Name: axSessionTTLEnvVar, Value: axSessionTTL()},
+		{Name: axInferenceCredentialURIEnvVar, Value: axInferenceCredentialURI(agent)},
 		{Name: "PLATFORM_AGENT_NAME", Value: agent.Name},
 		{Name: axAgentGatewayNameEnvVar, Value: axAgentGatewayName()},
 		{Name: axAgentImageEnvVar, Value: resolveAXAgentImage(agentImage)},

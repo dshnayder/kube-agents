@@ -323,6 +323,10 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 			corev1.EnvVar{Name: kubeProxyJWTUIDClaimEnv, Value: axOIDCUIDClaim},
 			corev1.EnvVar{Name: kubeProxyJWTAllowedPartitionsEnv, Value: axDefaultAtespace},
 			corev1.EnvVar{Name: kubeProxyPartitionByCallerEnv, Value: axKubeProxyPartitionByCaller},
+			corev1.EnvVar{Name: kubeProxyExtraProtectedLogNamespacesEnv, Value: axExtraProtectedLogNamespaces},
+			corev1.EnvVar{Name: kubeProxyAXGrantNATSURLEnv, Value: a2aNATSClientURL(agent)},
+			corev1.EnvVar{Name: kubeProxyAXGrantNATSTokenFileEnv, Value: a2aBusTokenPath + "/" + a2aBusTokenFile},
+			corev1.EnvVar{Name: kubeProxyAXGrantNATSCAFileEnv, Value: a2aNATSCAFile()},
 		)
 	}
 	if a2aSessionClusterViewEnabled(agent) {
@@ -364,18 +368,24 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 	var volumeMounts []corev1.VolumeMount
 	var volumes []corev1.Volume
 	if axModeEnabled() {
+		natsCA := a2aNATSCABundleVolume(agent)
+		natsCA.ConfigMap.Optional = ptr.To(true)
 		volumeMounts = []corev1.VolumeMount{
 			{Name: axServiceDNSCertVolumeName, MountPath: axServiceDNSCertMountPath, ReadOnly: true},
 			{Name: axServiceDNSCAName, MountPath: axServiceDNSCAMountPath, ReadOnly: true},
 			{Name: kubeAPITokenVolumeName, MountPath: kubeAPIAccessMountPath, ReadOnly: true},
 			scopeConfigMount(brokerScopeDir),
 			holdMount(),
+			a2aBusTokenVolumeMount(),
+			a2aNATSCABundleMount(),
 		}
 		volumes = []corev1.Volume{
 			scopeConfigVolume(agent),
 			holdVolume(agent),
 			buildServiceDNSCertificateVolume(),
 			buildServiceDNSClusterTrustBundleVolume(),
+			a2aBusTokenVolumeSource(),
+			natsCA,
 		}
 	} else {
 		volumeMounts = []corev1.VolumeMount{

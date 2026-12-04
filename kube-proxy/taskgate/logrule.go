@@ -2,6 +2,7 @@ package taskgate
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
@@ -13,6 +14,10 @@ const (
 	// a worker. Unset, blank or not a namespace name, the gate cannot name the platform
 	// namespace and refuses every worker log read, as the broker does.
 	PlatformNamespaceEnv = "KUBE_DEFAULT_NAMESPACE"
+
+	// ExtraProtectedLogNamespacesEnv lists extra comma-separated control-plane namespaces
+	// where container log reads are refused for profile workers and AX actors.
+	ExtraProtectedLogNamespacesEnv = "KUBE_PROXY_EXTRA_PROTECTED_LOG_NAMESPACES"
 
 	// ReasonProfileLogRead is the audit reason of a worker's container log read that the
 	// log read rule refuses. It is the broker's rule id (RULE_PROFILE_LOG_READ).
@@ -46,6 +51,23 @@ var namespaceName = regexp.MustCompile(`\A[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\z`)
 // it is a namespace name, and "" otherwise.
 func ParsePlatformNamespace(raw string) string {
 	return namespaceOrNone(strings.TrimSpace(raw))
+}
+
+// ParseProtectedNamespaces splits a comma-separated list of namespace names.
+// It trims whitespace, removes invalid or duplicate entries, and preserves order.
+func ParseProtectedNamespaces(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		ns := namespaceOrNone(strings.TrimSpace(part))
+		if ns == "" || slices.Contains(out, ns) {
+			continue
+		}
+		out = append(out, ns)
+	}
+	return out
 }
 
 // namespaceOrNone is name when it is a namespace name, and "" otherwise.
@@ -88,7 +110,7 @@ func refuseLogRead(message, detail string) error {
 // namespace is platform. When the gate cannot name both, it refuses each log read. A log
 // request whose namespace is empty or not a namespace name is refused, as the broker
 // refuses --all-namespaces. Each other request passes.
-func checkLogRead(attrs k8sapiproxy.AuthorizeAttributes, platform string) error {
+func checkLogRead(attrs k8sapiproxy.AuthorizeAttributes, platform string, extraProtected []string) error {
 	info := attrs.RequestInfo
 	if info == nil {
 		return refuseLogRead(messageLogNamespacesUnknown, "the request has no API classification, so the log read rule cannot read it")
@@ -104,8 +126,31 @@ func checkLogRead(attrs k8sapiproxy.AuthorizeAttributes, platform string) error 
 	if !namespaceName.MatchString(info.Namespace) {
 		return refuseLogRead(messageLogNamespace, "a log read whose namespace is empty or not a namespace name")
 	}
-	if info.Namespace == profile || info.Namespace == platform {
-		return refuseLogRead(messageLogNamespace, "a log read in the profile namespace or the platform namespace")
+	if info.Namespace == profile || info.Namespace == platform || slices.Contains(extraProtected, info.Namespace) {
+		return refuseLogRead(messageLogNamespace, "a log read in a protected control-plane namespace")
+	}
+	return nil
+}
+
+// checkAXLogRead refuses pods/log reads by an AX actor in the platform namespace
+// and in any namespace listed in extraProtected.
+func checkAXLogRead(attrs k8sapiproxy.AuthorizeAttributes, platform string, extraProtected []string) error {
+	info := attrs.RequestInfo
+	if info == nil {
+		return refuseLogRead(messageLogNamespacesUnknown, "the request has no API classification, so the log read rule cannot read it")
+	}
+	if !info.IsResourceRequest || info.APIGroup != coreAPIGroup ||
+		!strings.EqualFold(info.Resource, podsResource) || !strings.EqualFold(info.Subresource, logSubresource) {
+		return nil
+	}
+	if platform == "" {
+		return refuseLogRead(messageLogNamespacesUnknown, "a log read, and this proxy cannot name the platform namespace")
+	}
+	if !namespaceName.MatchString(info.Namespace) {
+		return refuseLogRead(messageLogNamespace, "a log read whose namespace is empty or not a namespace name")
+	}
+	if info.Namespace == platform || slices.Contains(extraProtected, info.Namespace) {
+		return refuseLogRead(messageLogNamespace, "a log read in a protected control-plane namespace")
 	}
 	return nil
 }

@@ -35,6 +35,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
 )
@@ -101,6 +102,8 @@ const (
 	axSignalTimeout            = 5 * time.Second
 	axGetProcessPollInterval   = 100 * time.Millisecond
 	axMaxStreamReconnectErrors = 5
+	axDefaultGrantTTL          = 2 * time.Hour
+	axGrantCleanupTimeout      = 5 * time.Second
 	credentialProxyTLSPort     = 8767
 	credentialProxyAudienceID  = "kubeagents-credential-proxy"
 
@@ -259,6 +262,13 @@ func (e *axExecutor) setHistoryKV(kv jetstream.KeyValue) {
 	e.historyMu.Unlock()
 }
 
+func (e *axExecutor) getHistoryKV() jetstream.KeyValue {
+	e.historyMu.Lock()
+	kv := e.historyKV
+	e.historyMu.Unlock()
+	return kv
+}
+
 func buildAtenetTLSCredentials(caFile, certFile, serverName string) (credentials.TransportCredentials, error) {
 	caPath := strings.TrimSpace(caFile)
 	certPath := strings.TrimSpace(certFile)
@@ -360,6 +370,21 @@ func (e *axExecutor) buildAgentGateway(atespace string) *axv1alpha1.Gateway {
 	agentName := e.platformAgentName()
 	kubeProxySvc := agentName + "-kube-proxy"
 	credProxySvc := agentName + "-credential-proxy"
+	inferenceRule := &ateapipb.HttpRule{
+		Hostnames: []string{
+			"inference-gateway." + ns + ".svc.cluster.local",
+			"inference-gateway." + ns + ".svc",
+		},
+		Ports: &ateapipb.Ports{Numbers: []int32{80}},
+	}
+	if credURI := strings.TrimSpace(e.cfg.AXInferenceCredentialURI); credURI != "" {
+		inferenceRule.Effects = &ateapipb.HttpRuleEffects{
+			ReplaceHeaders: []*ateapipb.CredentialHeader{{
+				Header:        "x-goog-api-key",
+				CredentialUri: credURI,
+			}},
+		}
+	}
 	return &axv1alpha1.Gateway{
 		Metadata: &axv1alpha1.ObjectMeta{
 			Atespace: atespace,
@@ -368,13 +393,7 @@ func (e *axExecutor) buildAgentGateway(atespace string) *axv1alpha1.Gateway {
 		Spec: &axv1alpha1.GatewaySpec{
 			Egress: []*ateapipb.EgressRule{
 				{
-					Http: &ateapipb.HttpRule{
-						Hostnames: []string{
-							"inference-gateway." + ns + ".svc.cluster.local",
-							"inference-gateway." + ns + ".svc",
-						},
-						Ports: &ateapipb.Ports{Numbers: []int32{80}},
-					},
+					Http: inferenceRule,
 				},
 				{
 					Https: &ateapipb.HttpsRule{
@@ -932,11 +951,11 @@ func (e *axExecutor) RunTurn(ctx context.Context, sessionID, prompt string) (str
 	createFn := func(createCtx context.Context, createAtespace, createTaskName string) (*axv1alpha1.Task, error) {
 		return e.createLazyAgentTask(createCtx, createAtespace, createTaskName, taskSession, taskLabels)
 	}
-	actor, err := e.ensureAndResumeTask(ctx, atespace, targetTask, taskLock, createFn)
+	actor, actorUID, err := e.ensureAndResumeTask(ctx, atespace, targetTask, taskLock, createFn)
 	if err != nil {
 		return "", err
 	}
-	return e.execInActor(ctx, atespace, actor, sessionID, cleanPrompt)
+	return e.execInActor(ctx, atespace, targetTask, actor, actorUID, sessionID, cleanPrompt)
 }
 
 func (e *axExecutor) gkeEnvVars() []*axv1alpha1.EnvVar {
@@ -978,9 +997,9 @@ func (e *axExecutor) ensureAndResumeTask(
 	atespace, targetTask string,
 	taskLock *sync.Mutex,
 	createFn lazyTaskCreator,
-) (string, error) {
+) (actor, actorUID string, err error) {
 	if err := e.ensureGateways(ctx, atespace); err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	taskLock.Lock()
@@ -994,20 +1013,20 @@ func (e *axExecutor) ensureAndResumeTask(
 		task, err = createFn(ctx, atespace, targetTask)
 	}
 	if err != nil {
-		return "", fmt.Errorf("get or create AX task %s/%s: %w", atespace, targetTask, err)
+		return "", "", fmt.Errorf("get or create AX task %s/%s: %w", atespace, targetTask, err)
 	}
 
 	if isTaskRunningAndReady(task) {
-		return task.GetStatus().GetActor(), nil
+		return task.GetStatus().GetActor(), strings.TrimSpace(task.GetStatus().GetActorUid()), nil
 	}
 
 	if task.GetStatus().GetState() != axv1alpha1.TaskState_TASK_STATE_RUNNING {
 		resumed, err := e.resumeWithBackoff(ctx, atespace, targetTask)
 		if err != nil {
-			return "", fmt.Errorf("resume AX task %s/%s: %w", atespace, targetTask, err)
+			return "", "", fmt.Errorf("resume AX task %s/%s: %w", atespace, targetTask, err)
 		}
 		if isTaskRunningAndReady(resumed) {
-			return resumed.GetStatus().GetActor(), nil
+			return resumed.GetStatus().GetActor(), strings.TrimSpace(resumed.GetStatus().GetActorUid()), nil
 		}
 	}
 
@@ -1018,7 +1037,7 @@ func (e *axExecutor) ensureAndResumeTask(
 	for {
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", "", ctx.Err()
 		case <-ticker.C:
 		}
 
@@ -1028,15 +1047,15 @@ func (e *axExecutor) ensureAndResumeTask(
 		})
 		if err != nil {
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				return "", "", ctx.Err()
 			}
 			if isTransientAXCode(status.Code(err)) {
 				continue
 			}
-			return "", fmt.Errorf("poll AX task %s/%s: %w", atespace, targetTask, err)
+			return "", "", fmt.Errorf("poll AX task %s/%s: %w", atespace, targetTask, err)
 		}
 		if isTaskRunningAndReady(task) {
-			return task.GetStatus().GetActor(), nil
+			return task.GetStatus().GetActor(), strings.TrimSpace(task.GetStatus().GetActorUid()), nil
 		}
 
 		needsResume := task.GetStatus().GetState() != axv1alpha1.TaskState_TASK_STATE_RUNNING ||
@@ -1045,10 +1064,10 @@ func (e *axExecutor) ensureAndResumeTask(
 			lastResume = time.Now()
 			resumed, resumeErr := e.resumeWithBackoff(ctx, atespace, targetTask)
 			if resumeErr != nil && status.Code(resumeErr) != codes.FailedPrecondition {
-				return "", fmt.Errorf("re-resume AX task %s/%s: %w", atespace, targetTask, resumeErr)
+				return "", "", fmt.Errorf("re-resume AX task %s/%s: %w", atespace, targetTask, resumeErr)
 			}
 			if isTaskRunningAndReady(resumed) {
-				return resumed.GetStatus().GetActor(), nil
+				return resumed.GetStatus().GetActor(), strings.TrimSpace(resumed.GetStatus().GetActorUid()), nil
 			}
 		}
 	}
@@ -1404,7 +1423,7 @@ func decodeCoreAgentOutput(stdout []byte) (decodedCoreAgentTurn, error) {
 	return out, nil
 }
 
-func (e *axExecutor) execInActor(ctx context.Context, atespace, actor, sessionID, cleanPrompt string) (string, error) {
+func (e *axExecutor) execInActor(ctx context.Context, atespace, targetTask, actor, actorUID, sessionID, cleanPrompt string) (string, error) {
 	history, err := e.loadHistory(ctx, sessionID)
 	if err != nil {
 		return "", err
@@ -1431,6 +1450,32 @@ func (e *axExecutor) execInActor(ctx context.Context, atespace, actor, sessionID
 		"HERMES_SESSION_ID": sessionID,
 	}
 	e.applyGKEEnv(env)
+
+	if kv := e.getHistoryKV(); kv != nil && actorUID != "" {
+		now := e.now()
+		expiresAt := now.Add(axDefaultGrantTTL)
+		if deadline, ok := ctx.Deadline(); ok && deadline.After(now) {
+			expiresAt = deadline
+		}
+		grant := axgrants.Grant{
+			ActorUID:  actorUID,
+			TaskName:  targetTask,
+			SessionID: sessionID,
+			Atespace:  atespace,
+			Profile:   e.cfg.Profile,
+			ExpiresAt: expiresAt,
+		}
+		if err := axgrants.Put(ctx, kv, grant); err != nil {
+			return "", fmt.Errorf("publish AX actor grant for %s: %w", targetTask, err)
+		}
+		defer func() {
+			delCtx, cancel := context.WithTimeout(context.Background(), axGrantCleanupTimeout)
+			defer cancel()
+			if delErr := axgrants.Delete(delCtx, kv, actorUID); delErr != nil && e.cfg.Logger != nil {
+				e.cfg.Logger.Warn("failed to delete AX actor grant", "actor_uid", actorUID, "task", targetTask, "err", delErr)
+			}
+		}()
+	}
 
 	stdoutBytes, stderrBytes, exitCode, err := e.runProcessInActor(ctx, atespace, actor, actorProcessSpec{
 		Command: []string{

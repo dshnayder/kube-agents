@@ -5076,6 +5076,8 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	if driftDetectorEnabled(agent) {
 		envVars = append(envVars, corev1.EnvVar{Name: watcherSubscriptionEnvVar, Value: watcherPubsubSubscription(agent)})
 	}
+	revocationsEnvAdded := false
+	maxLifetimeEnvAdded := false
 	if a2aSessionClusterViewEnabled(agent) {
 		// The session pods' audience. Rendered only under the session pods'
 		// cluster view (the session route's default, or the operator's flag),
@@ -5095,12 +5097,14 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		// its turn has ended (credential_proxy_session_revocations.go).
 		if credentialProxySessionRevocationsEnabled(agent, profiles) {
 			envVars = append(envVars, credentialProxySessionRevocationsEnv(agent)...)
+			revocationsEnvAdded = true
 		}
 		// The session gate holds a session credential to the same lifetime
 		// ceiling as a task credential. The profile env carries it when there
 		// are profile callers; without them, render it here, once.
 		if profiles.SessionSigningPublic != "" && !(profiles.enabled() && profiles.MaxLifetime.Name != "") {
 			envVars = append(envVars, a2aTaskCredentialMaxLifetimeEnv(agent))
+			maxLifetimeEnvAdded = true
 		}
 	}
 	// The MCP server's audience, under its flag on a mode-next install only
@@ -5132,7 +5136,17 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 			corev1.EnvVar{Name: credentialProxyOIDCUIDClaimEnv, Value: axOIDCUIDClaim},
 			corev1.EnvVar{Name: credentialProxyTLSPortEnv, Value: strconv.Itoa(int(credentialProxyTLSPort))},
 			corev1.EnvVar{Name: credentialProxyTLSCertFileEnv, Value: axServiceDNSCertFile},
+			corev1.EnvVar{Name: credentialProxyExtraProtectedLogNamespacesEnv, Value: axExtraProtectedLogNamespaces},
+			corev1.EnvVar{Name: credentialProxyAXGrantsEnforceEnv, Value: "true"},
+			corev1.EnvVar{Name: credentialProxyAXGrantsSocketEnv, Value: axSessionRevocationsSocketPath},
+			corev1.EnvVar{Name: a2aAXGrantsEnabledEnv, Value: "true"},
 		)
+		if !revocationsEnvAdded {
+			envVars = append(envVars, credentialProxySessionRevocationsEnv(agent)...)
+		}
+		if !maxLifetimeEnvAdded && !(profiles.enabled() && profiles.MaxLifetime.Name != "") {
+			envVars = append(envVars, a2aTaskCredentialMaxLifetimeEnv(agent))
+		}
 	}
 	if harness := agent.Spec.Harness; harnessOnKind(harness) {
 		// kind: the proxy serves the cluster it runs in. Write its kubeconfig from the pod's service account mount --

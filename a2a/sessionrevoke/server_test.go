@@ -16,7 +16,9 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
@@ -367,5 +369,159 @@ func TestRunAMalformedRecordIsAGap(t *testing.T) {
 	waitUntil(t, "the gap refused the earlier credential", func() bool {
 		code, _ := check(t, cl, "j", issued)
 		return code == http.StatusForbidden
+	})
+}
+
+func getAXGrant(t *testing.T, h http.Handler, method, target string) (int, axGrantAnswer) {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(method, target, nil))
+	var a axGrantAnswer
+	if err := json.Unmarshal(rr.Body.Bytes(), &a); err != nil {
+		t.Fatalf("%s %s: body %q: %v", method, target, rr.Body.String(), err)
+	}
+	return rr.Code, a
+}
+
+func startJetStreamServer(t *testing.T) (*server.Server, jetstream.KeyValue) {
+	t.Helper()
+	srv, err := server.NewServer(&server.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+		NoLog:     true,
+		NoSigs:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Start()
+	t.Cleanup(srv.Shutdown)
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("nats-server not ready")
+	}
+	nc, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := js.CreateKeyValue(context.Background(), jetstream.KeyValueConfig{Bucket: axgrants.DefaultKVBucket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, kv
+}
+
+func TestHandlerWithAXGrants(t *testing.T) {
+	c := newClock()
+	s := NewSet(time.Hour, c.now)
+
+	// Nil watcher returns 501, non-GET returns 405, missing uid returns 400.
+	disabled := Handler(s)
+	if code, a := getAXGrant(t, disabled, http.MethodPost, "/ax-grant?uid=u1"); code != http.StatusMethodNotAllowed || a.OK {
+		t.Fatalf("POST /ax-grant: %d %+v", code, a)
+	}
+	if code, a := getAXGrant(t, disabled, http.MethodGet, "/ax-grant"); code != http.StatusBadRequest || a.OK {
+		t.Fatalf("GET /ax-grant without uid: %d %+v", code, a)
+	}
+	if code, a := getAXGrant(t, disabled, http.MethodGet, "/ax-grant?uid=u1"); code != http.StatusNotImplemented || a.OK {
+		t.Fatalf("GET /ax-grant with nil watcher: %d %+v", code, a)
+	}
+
+	// Real KV watcher: 403 before Start, 403 when missing, 200 when active, 403 when expired.
+	_, kv := startJetStreamServer(t)
+	w := axgrants.NewWatcher(kv)
+	h := HandlerWithAXGrants(s, w)
+
+	if code, a := getAXGrant(t, h, http.MethodGet, "/ax-grant?uid=u1"); code != http.StatusForbidden || a.OK || a.Reason == "" {
+		t.Fatalf("GET /ax-grant before Start: %d %+v", code, a)
+	}
+
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("watcher.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	waitUntil(t, "ax grants watcher ready", w.Ready)
+
+	if code, a := getAXGrant(t, h, http.MethodGet, "/ax-grant?uid=u1"); code != http.StatusForbidden || a.OK {
+		t.Fatalf("GET /ax-grant missing uid: %d %+v", code, a)
+	}
+
+	grant := axgrants.Grant{
+		ActorUID:  "u1",
+		TaskName:  "platform-agent",
+		SessionID: "sess-1",
+		ExpiresAt: c.now().Add(time.Minute),
+	}
+	if err := axgrants.Put(context.Background(), kv, grant); err != nil {
+		t.Fatalf("axgrants.Put: %v", err)
+	}
+	waitUntil(t, "grant visible on /ax-grant", func() bool {
+		code, a := getAXGrant(t, h, http.MethodGet, "/ax-grant?uid=u1")
+		return code == http.StatusOK && a.OK && a.Grant != nil && a.Grant.TaskName == "platform-agent"
+	})
+
+	// Advance clock past ExpiresAt -> 403.
+	c.advance(2 * time.Minute)
+	if code, a := getAXGrant(t, h, http.MethodGet, "/ax-grant?uid=u1"); code != http.StatusForbidden || a.OK {
+		t.Fatalf("GET /ax-grant expired: %d %+v", code, a)
+	}
+}
+
+func TestRunWithAXGrants(t *testing.T) {
+	srv, kv := startJetStreamServer(t)
+	sock := filepath.Join(t.TempDir(), "ax.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			URL:             srv.ClientURL(),
+			Socket:          sock,
+			MaxLifetime:     time.Hour,
+			Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+			AXGrantsEnabled: true,
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	cl := socketClient(sock)
+	grant := axgrants.Grant{
+		ActorUID:  "actor-live-1",
+		TaskName:  "platform-agent",
+		ExpiresAt: time.Now().Add(time.Hour),
+	}
+	if err := axgrants.Put(context.Background(), kv, grant); err != nil {
+		t.Fatalf("axgrants.Put: %v", err)
+	}
+
+	waitUntil(t, "/ax-grant returns 200", func() bool {
+		resp, err := cl.Get("http://unix/ax-grant?uid=actor-live-1")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		var a axGrantAnswer
+		_ = json.NewDecoder(resp.Body).Decode(&a)
+		return resp.StatusCode == http.StatusOK && a.OK && a.Grant != nil && a.Grant.ActorUID == "actor-live-1"
+	})
+
+	if err := axgrants.Delete(context.Background(), kv, "actor-live-1"); err != nil {
+		t.Fatalf("axgrants.Delete: %v", err)
+	}
+	waitUntil(t, "/ax-grant returns 403 after delete", func() bool {
+		resp, err := cl.Get("http://unix/ax-grant?uid=actor-live-1")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusForbidden
 	})
 }

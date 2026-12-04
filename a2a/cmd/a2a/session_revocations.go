@@ -57,10 +57,11 @@ func runSessionRevocations(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	return sessionrevoke.Run(ctx, sessionrevoke.Config{
-		URL:         url,
-		Socket:      *socket,
-		MaxLifetime: maxLifetime,
-		NATSOptions: append(tokenOpts, lib.TLSOptions()...),
-		Log:         slog.New(slog.NewJSONHandler(os.Stderr, nil)),
+		URL:             url,
+		Socket:          *socket,
+		MaxLifetime:     maxLifetime,
+		NATSOptions:     append(tokenOpts, lib.TLSOptions()...),
+		Log:             slog.New(slog.NewJSONHandler(os.Stderr, nil)),
+		AXGrantsEnabled: os.Getenv(sessionrevoke.EnvAXGrantsEnabled) == "true",
 	})
 }

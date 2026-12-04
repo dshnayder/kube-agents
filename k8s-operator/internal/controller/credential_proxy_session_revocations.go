@@ -62,6 +62,36 @@ const (
 // no bus token (the exec tier drops the broker's), so only the broker pod
 // presents one.
 func sessionRevocationsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	if axModeEnabled() {
+		// In AX mode, both credential-proxy (session-revocations) and kube-proxy
+		// share agentServiceAccountName and watch ax-grant.> in KV_runtime-state
+		// read-only through their respective inbox prefixes.
+		kvRuntimeState := a2aKVStreamPrefix + a2aRuntimeStateBucket
+		grantSubj := "$KV." + a2aRuntimeStateBucket + ".ax-grant.>"
+		return a2aIdentity{
+			user:    a2aSessionRevocationsUser,
+			account: a2aAccountControl,
+			comment: "the broker's session-credential revocation process and kube-proxy AX grant watcher. " +
+				"Subscribes to session turn ends and watches ax-grant.> in KV_runtime-state read-only.",
+			auth:           a2aAuthCallout,
+			serviceAccount: a2aServiceAccountName(ns, agentServiceAccountName(agent)),
+			publish: []string{
+				"$JS.API.STREAM.INFO." + kvRuntimeState,
+				"$JS.API.CONSUMER.CREATE." + kvRuntimeState + ".*." + grantSubj,
+				"$JS.API.CONSUMER.DELETE." + kvRuntimeState + ".*",
+				"$JS.FC." + kvRuntimeState + ".>",
+				"$JS.API.DIRECT.GET." + kvRuntimeState + "." + grantSubj,
+				"_INBOX." + a2aSessionRevocationsUser + ".>",
+				"_INBOX." + a2aKubeProxyBusUser + ".>",
+			},
+			subscribe: []string{
+				a2aSessionTurnEndSubject,
+				grantSubj,
+				"_INBOX." + a2aSessionRevocationsUser + ".>",
+				"_INBOX." + a2aKubeProxyBusUser + ".>",
+			},
+		}
+	}
 	return a2aIdentity{
 		user:    a2aSessionRevocationsUser,
 		account: a2aAccountControl,
@@ -115,7 +145,7 @@ func sessionRevocationsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string
 // the session pods' cluster view with a session-signing public key rendered
 // (credentialProxySessionSigningEnv).
 func credentialProxySessionRevocationsEnabled(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) bool {
-	return a2aSessionClusterViewEnabled(agent) && profiles.SessionSigningPublic != ""
+	return axModeEnabled() || (a2aSessionClusterViewEnabled(agent) && profiles.SessionSigningPublic != "")
 }
 
 // credentialProxySessionRevocationsEnv is what the revocation process reads

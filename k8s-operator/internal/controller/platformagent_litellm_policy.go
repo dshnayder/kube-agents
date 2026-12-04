@@ -149,6 +149,18 @@ func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpo
 		Ports: []networkingv1.NetworkPolicyPort{tcpPort(litellmPort)},
 		From:  []networkingv1.NetworkPolicyPeer{profileNamespacePeer(agent)},
 	})
+	if axModeEnabled() {
+		// Allow ATE egress pods to forward AX task inference traffic to LiteLLM.
+		ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
+			Ports: []networkingv1.NetworkPolicyPort{
+				tcpPort(a2aLiteLLMUpstreamPort),
+				tcpPort(litellmPort),
+			},
+			From: []networkingv1.NetworkPolicyPeer{
+				namespacedPodPeer(ateSystemNamespace, map[string]string{podLabelApp: ateEgressAppLabel}),
+			},
+		})
+	}
 
 	dnsPeers := []networkingv1.NetworkPolicyPeer{
 		namespacedPodPeer(kubeSystemNamespace, map[string]string{labelK8sApp: kubeDNSAppLabel}),

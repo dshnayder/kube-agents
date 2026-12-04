@@ -40,6 +40,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
@@ -151,6 +152,9 @@ func (s *fakeAXServer) CreateTask(_ context.Context, req *axv1alpha1.CreateTaskR
 	}
 	stored.Status.State = axv1alpha1.TaskState_TASK_STATE_SUSPENDED
 	stored.Status.Actor = stored.GetMetadata().GetName()
+	if stored.Status.ActorUid == "" {
+		stored.Status.ActorUid = "uid-" + stored.GetMetadata().GetName()
+	}
 	s.tasks[key] = stored
 	s.createdTasks = append(s.createdTasks, proto.Clone(stored).(*axv1alpha1.Task))
 	return proto.Clone(stored).(*axv1alpha1.Task), nil
@@ -232,6 +236,9 @@ func (s *fakeAXServer) ResumeTask(_ context.Context, req *axv1alpha1.ResumeTaskR
 	t.Status.State = axv1alpha1.TaskState_TASK_STATE_RUNNING
 	if t.Status.Actor == "" {
 		t.Status.Actor = req.GetName()
+	}
+	if t.Status.ActorUid == "" {
+		t.Status.ActorUid = "uid-" + req.GetName()
 	}
 	t.Status.Conditions = []*axv1alpha1.Condition{
 		{Type: axv1alpha1.ConditionWorkspaceReady, Status: "True"},
@@ -1846,4 +1853,125 @@ func TestAX_ClusterAgentPrefixOverridesSessionAndEphemeralMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAX_ActorGrantLifecycleSuccessAndError(t *testing.T) {
+	_, natsURL := startServer(t)
+	nc, err := nats.Connect(natsURL)
+	if err != nil {
+		t.Fatalf("nats.Connect: %v", err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	kv, err := js.KeyValue(context.Background(), "runtime-state")
+	if err != nil {
+		t.Fatalf("js.KeyValue: %v", err)
+	}
+
+	_, axAddr, fakeProc, routerAddr := startTestAXAndRouter(t, nil)
+	exec := newTestAXExec(t, axAddr, routerAddr, nil)
+	exec.setHistoryKV(kv)
+
+	wantKey, err := axgrants.Key("uid-platform-agent")
+	if err != nil {
+		t.Fatalf("axgrants.Key: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		failRun bool
+	}{
+		{name: "success", failRun: false},
+		{name: "error", failRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawGrantDuringTurn axgrants.Grant
+			var grantLookupErr error
+			fakeProc.handler = func(_ recordedProcessCall, env coreagentwire.Envelope) ([]byte, []byte, int32) {
+				entry, getErr := kv.Get(context.Background(), wantKey)
+				if getErr != nil {
+					grantLookupErr = getErr
+				} else {
+					grantLookupErr = json.Unmarshal(entry.Value(), &sawGrantDuringTurn)
+				}
+				if tc.failRun {
+					return mustEncodeCoreAgentLines(
+						coreagentwire.Event{Type: coreagentwire.TypeInit, Session: env.Session, Model: "model-default"},
+						coreagentwire.Event{Type: coreagentwire.TypeResult, Failed: true, Error: "turn boom"},
+					), nil, 1
+				}
+				return mustEncodeCoreAgentLines(
+					coreagentwire.Event{Type: coreagentwire.TypeInit, Session: env.Session, Model: "model-default"},
+					coreagentwire.Event{Type: coreagentwire.TypeResult, Text: "ok"},
+				), nil, 0
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, runErr := exec.RunTurn(ctx, "sess-"+tc.name, "check grant")
+			if tc.failRun {
+				if runErr == nil {
+					t.Fatal("RunTurn succeeded, want error")
+				}
+			} else if runErr != nil {
+				t.Fatalf("RunTurn: %v", runErr)
+			}
+
+			if grantLookupErr != nil {
+				t.Fatalf("expected active grant during turn, got error: %v", grantLookupErr)
+			}
+			if sawGrantDuringTurn.ActorUID != "uid-platform-agent" ||
+				sawGrantDuringTurn.TaskName != "platform-agent" ||
+				sawGrantDuringTurn.SessionID != "sess-"+tc.name ||
+				sawGrantDuringTurn.Atespace != "default" ||
+				sawGrantDuringTurn.Profile != "platform" ||
+				sawGrantDuringTurn.ExpiresAt.IsZero() {
+				t.Errorf("unexpected grant during turn: %+v", sawGrantDuringTurn)
+			}
+
+			if _, err := kv.Get(context.Background(), wantKey); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("grant key after turn: err = %v, want ErrKeyNotFound", err)
+			}
+		})
+	}
+}
+
+func TestAX_InferenceCredentialURIReplaceHeader(t *testing.T) {
+	_, axAddr, _, routerAddr := startTestAXAndRouter(t, nil)
+
+	t.Run("omitted when empty", func(t *testing.T) {
+		exec := newTestAXExecWithConfig(t, axAddr, routerAddr, nil, func(cfg *Config) {
+			cfg.AXInferenceCredentialURI = ""
+		})
+		gw := exec.buildAgentGateway("default")
+		httpRule := gw.GetSpec().GetEgress()[0].GetHttp()
+		if httpRule == nil {
+			t.Fatal("first egress rule is not HttpRule")
+		}
+		if httpRule.GetEffects() != nil {
+			t.Errorf("HttpRule.Effects = %+v, want nil when AXInferenceCredentialURI is empty", httpRule.GetEffects())
+		}
+	})
+
+	t.Run("configured replaces x-goog-api-key header", func(t *testing.T) {
+		const uri = "ate-secret://k8s.io/kubeagents-system/litellm-tier-key/api-key"
+		exec := newTestAXExecWithConfig(t, axAddr, routerAddr, nil, func(cfg *Config) {
+			cfg.AXInferenceCredentialURI = "  " + uri + "  "
+		})
+		gw := exec.buildAgentGateway("default")
+		httpRule := gw.GetSpec().GetEgress()[0].GetHttp()
+		if httpRule == nil {
+			t.Fatal("first egress rule is not HttpRule")
+		}
+		headers := httpRule.GetEffects().GetReplaceHeaders()
+		if len(headers) != 1 {
+			t.Fatalf("ReplaceHeaders len = %d, want 1", len(headers))
+		}
+		if headers[0].GetHeader() != "x-goog-api-key" || headers[0].GetCredentialUri() != uri {
+			t.Errorf("ReplaceHeaders[0] = (%q, %q), want (x-goog-api-key, %q)", headers[0].GetHeader(), headers[0].GetCredentialUri(), uri)
+		}
+	})
 }

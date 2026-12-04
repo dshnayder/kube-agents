@@ -1412,8 +1412,8 @@ start_audit_report_store() {
 # every session credential, and nothing else stops.
 start_session_revocations() {
   [[ "${A2A_SESSION_REVOCATIONS:-}" == "1" ]] || return 0
-  if [ -z "${A2A_SESSION_SIGNING_PUBLIC_KEYS:-}" ]; then
-    echo "start-services: A2A_SESSION_REVOCATIONS=1 but A2A_SESSION_SIGNING_PUBLIC_KEYS is empty; the session revocation process is not started" >&2
+  if [ -z "${A2A_SESSION_SIGNING_PUBLIC_KEYS:-}" ] && [ "${A2A_AX_GRANTS_ENABLED:-}" != "true" ]; then
+    echo "start-services: A2A_SESSION_REVOCATIONS=1 but A2A_SESSION_SIGNING_PUBLIC_KEYS is empty and A2A_AX_GRANTS_ENABLED is not true; the session revocation process is not started" >&2
     return 0
   fi
 

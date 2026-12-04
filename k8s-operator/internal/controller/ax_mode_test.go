@@ -181,17 +181,21 @@ func TestAXModeKeepsKubeProxyAndDeletesLegacyGatewayAndShell(t *testing.T) {
 		kpEnv[e.Name] = e.Value
 	}
 	wantKPEnv := map[string]string{
-		"KUBE_PROXY_TLS_CERT_FILE":           "/run/servicedns-cert/credential-bundle.pem",
-		"KUBE_PROXY_TLS_KEY_FILE":            "/run/servicedns-cert/credential-bundle.pem",
-		"KUBE_PROXY_AUTH_MODE":               "jwt,token-review",
-		"KUBE_PROXY_JWT_ISSUER":              "https://idp.ate-system.svc",
-		"KUBE_PROXY_JWT_AUDIENCES":           "https://platform-agent-kube-proxy.kubeagents-system.svc:8443",
-		"KUBE_PROXY_JWT_CA_FILE":             "/run/servicedns-ca/trust-bundle.pem",
-		"KUBE_PROXY_JWT_REQUIRED_SUB_PREFIX": "actor/",
-		"KUBE_PROXY_JWT_PARTITION_CLAIM":     `actor\.ate\.dev.atespace`,
-		"KUBE_PROXY_JWT_UID_CLAIM":           `actor\.ate\.dev.actorUID`,
-		"KUBE_PROXY_JWT_ALLOWED_PARTITIONS":  "default",
-		"KUBE_PROXY_PARTITION_BY_CALLER":     "partition",
+		"KUBE_PROXY_TLS_CERT_FILE":                  "/run/servicedns-cert/credential-bundle.pem",
+		"KUBE_PROXY_TLS_KEY_FILE":                   "/run/servicedns-cert/credential-bundle.pem",
+		"KUBE_PROXY_AUTH_MODE":                      "jwt,token-review",
+		"KUBE_PROXY_JWT_ISSUER":                     "https://idp.ate-system.svc",
+		"KUBE_PROXY_JWT_AUDIENCES":                  "https://platform-agent-kube-proxy.kubeagents-system.svc:8443",
+		"KUBE_PROXY_JWT_CA_FILE":                    "/run/servicedns-ca/trust-bundle.pem",
+		"KUBE_PROXY_JWT_REQUIRED_SUB_PREFIX":        "actor/",
+		"KUBE_PROXY_JWT_PARTITION_CLAIM":            `actor\.ate\.dev.atespace`,
+		"KUBE_PROXY_JWT_UID_CLAIM":                  `actor\.ate\.dev.actorUID`,
+		"KUBE_PROXY_JWT_ALLOWED_PARTITIONS":         "default",
+		"KUBE_PROXY_PARTITION_BY_CALLER":            "partition",
+		"KUBE_PROXY_EXTRA_PROTECTED_LOG_NAMESPACES": "ax-system,ate-system",
+		"KUBE_PROXY_AX_GRANT_NATS_URL":              a2aNATSClientURL(agent),
+		"KUBE_PROXY_AX_GRANT_NATS_TOKEN_FILE":       a2aBusTokenPath + "/" + a2aBusTokenFile,
+		"KUBE_PROXY_AX_GRANT_NATS_CA_FILE":          a2aNATSCAFile(),
 	}
 	for k, want := range wantKPEnv {
 		if got := kpEnv[k]; got != want {
@@ -304,9 +308,10 @@ func TestAXModeInjectsBridgeIntoA2AGateway(t *testing.T) {
 		"ATENET_ROUTER_ADDR":        "atenet-router.ate-system.svc.cluster.local:443",
 		"AX_ATESPACE":               "default",
 		"AX_DEFAULT_TASK":           "platform-agent",
-		"AX_TASK_MODE":              "session",
-		"AX_SESSION_TTL":            "24h",
-		"PLATFORM_AGENT_NAME":       "platform-agent",
+		"AX_TASK_MODE":                "session",
+		"AX_SESSION_TTL":              "24h",
+		"AX_INFERENCE_CREDENTIAL_URI": "ate-secret://k8s.io/default/kubeagents-system/platform-agent-inference-key-agent/api-key",
+		"PLATFORM_AGENT_NAME":         "platform-agent",
 		"AX_AGENT_GATEWAY_NAME":     "kube-agents-agent-gw",
 		"AX_AGENT_IMAGE":            "us-central1-docker.pkg.dev/demo/ate-images/ax-kube-agent@sha256:1111",
 		"AX_TASK_CPU":               "500m",
@@ -462,6 +467,27 @@ func TestAXModeCredentialProxyOIDCAndNetworkPolicy(t *testing.T) {
 	if got := envByName["CREDENTIAL_PROXY_TLS_CERT_FILE"]; got != "/run/servicedns-cert/credential-bundle.pem" {
 		t.Errorf("CREDENTIAL_PROXY_TLS_CERT_FILE = %q, want /run/servicedns-cert/credential-bundle.pem", got)
 	}
+	if got := envByName["CREDENTIAL_PROXY_EXTRA_PROTECTED_LOG_NAMESPACES"]; got != "ax-system,ate-system" {
+		t.Errorf("CREDENTIAL_PROXY_EXTRA_PROTECTED_LOG_NAMESPACES = %q, want ax-system,ate-system", got)
+	}
+	if got := envByName["CREDENTIAL_PROXY_AX_GRANTS_ENFORCE"]; got != "true" {
+		t.Errorf("CREDENTIAL_PROXY_AX_GRANTS_ENFORCE = %q, want true", got)
+	}
+	if got := envByName["CREDENTIAL_PROXY_AX_GRANTS_SOCKET"]; got != "/var/run/credential-proxy/session-revocations.sock" {
+		t.Errorf("CREDENTIAL_PROXY_AX_GRANTS_SOCKET = %q, want /var/run/credential-proxy/session-revocations.sock", got)
+	}
+	if got := envByName["A2A_AX_GRANTS_ENABLED"]; got != "true" {
+		t.Errorf("A2A_AX_GRANTS_ENABLED = %q, want true", got)
+	}
+	if got := envByName["A2A_SESSION_REVOCATIONS"]; got != "1" {
+		t.Errorf("A2A_SESSION_REVOCATIONS = %q, want 1", got)
+	}
+	if got := envByName["NATS_URL"]; got != a2aNATSClientURL(agent) {
+		t.Errorf("NATS_URL = %q, want %q", got, a2aNATSClientURL(agent))
+	}
+	if got := envByName["NATS_CA_FILE"]; got != a2aNATSCAFile() {
+		t.Errorf("NATS_CA_FILE = %q, want %q", got, a2aNATSCAFile())
+	}
 
 	foundMount := false
 	for _, m := range container.VolumeMounts {
@@ -602,10 +628,13 @@ func TestAXModeGatewayEgressPolicyAllowsAXAndATE(t *testing.T) {
 }
 
 func TestAXModeBridgeIdentityAddsAXHistoryGrant(t *testing.T) {
-	const wantGrant = "$JS.API.DIRECT.GET.KV_runtime-state.$KV.runtime-state.ax-history.>"
-	hasGrant := func(list []string) bool {
+	wantGrants := []string{
+		"$JS.API.DIRECT.GET.KV_runtime-state.$KV.runtime-state.ax-history.>",
+		"$JS.API.DIRECT.GET.KV_runtime-state.$KV.runtime-state.ax-grant.>",
+	}
+	hasGrant := func(list []string, target string) bool {
 		for _, item := range list {
-			if item == wantGrant {
+			if item == target {
 				return true
 			}
 		}
@@ -613,12 +642,217 @@ func TestAXModeBridgeIdentityAddsAXHistoryGrant(t *testing.T) {
 	}
 
 	t.Setenv("AX_ENABLED", "")
-	if hasGrant(bridgeIdentity().publish) {
-		t.Fatalf("non-AX bridgeIdentity must not include %q", wantGrant)
+	for _, want := range wantGrants {
+		if hasGrant(bridgeIdentity().publish, want) {
+			t.Fatalf("non-AX bridgeIdentity must not include %q", want)
+		}
 	}
 
 	t.Setenv("AX_ENABLED", "true")
-	if !hasGrant(bridgeIdentity().publish) {
-		t.Fatalf("AX bridgeIdentity missing %q", wantGrant)
+	for _, want := range wantGrants {
+		if !hasGrant(bridgeIdentity().publish, want) {
+			t.Fatalf("AX bridgeIdentity missing %q", want)
+		}
+	}
+}
+
+func TestAXModeInferenceKeySecretLabel(t *testing.T) {
+	ctx := context.Background()
+	scheme := setupScheme()
+	makeReconciler := func(agent *agentv1alpha1.PlatformAgent) (*PlatformAgentReconciler, client.Client) {
+		cl := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(agent).
+			WithStatusSubresource(agent).
+			Build()
+		return &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}, cl
+	}
+
+	t.Run("non-AX omits ax.io/credential label", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "")
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system", UID: "agent-uid-1"},
+		}
+		r, cl := makeReconciler(agent)
+		cls := installInferenceKeyClass(agent, inferenceKeyClassAgent)
+		if _, _, err := r.ensureInferenceKey(ctx, agent, cls, ""); err != nil {
+			t.Fatalf("ensureInferenceKey: %v", err)
+		}
+		sec := &corev1.Secret{}
+		if err := cl.Get(ctx, cls.secret, sec); err != nil {
+			t.Fatalf("get secret: %v", err)
+		}
+		if _, ok := sec.Labels[axCredentialLabelKey]; ok {
+			t.Fatalf("non-AX secret must not carry %s label, got %v", axCredentialLabelKey, sec.Labels)
+		}
+	})
+
+	t.Run("AX stamps ax.io/credential label on minted and existing secrets", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "true")
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system", UID: "agent-uid-2"},
+		}
+		r, cl := makeReconciler(agent)
+		cls := installInferenceKeyClass(agent, inferenceKeyClassAgent)
+		if _, _, err := r.ensureInferenceKey(ctx, agent, cls, ""); err != nil {
+			t.Fatalf("ensureInferenceKey: %v", err)
+		}
+		sec := &corev1.Secret{}
+		if err := cl.Get(ctx, cls.secret, sec); err != nil {
+			t.Fatalf("get secret: %v", err)
+		}
+		if got := sec.Labels[axCredentialLabelKey]; got != axCredentialLabelValue {
+			t.Fatalf("AX secret label %s = %q, want %q", axCredentialLabelKey, got, axCredentialLabelValue)
+		}
+	})
+}
+
+func TestAXModeInferenceCredentialURIOverrides(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system"},
+	}
+	t.Setenv("AX_INFERENCE_CREDENTIAL_URI", "")
+	wantDefault := "ate-secret://k8s.io/default/kubeagents-system/platform-agent-inference-key-agent/api-key"
+	if got := axInferenceCredentialURI(agent); got != wantDefault {
+		t.Fatalf("default axInferenceCredentialURI = %q, want %q", got, wantDefault)
+	}
+	t.Setenv("AX_INFERENCE_CREDENTIAL_URI", "ate-secret://k8s.io/custom/ns/sec/key")
+	if got := axInferenceCredentialURI(agent); got != "ate-secret://k8s.io/custom/ns/sec/key" {
+		t.Fatalf("override axInferenceCredentialURI = %q", got)
+	}
+	for _, disabled := range []string{"off", "OFF", "none", "NONE"} {
+		t.Setenv("AX_INFERENCE_CREDENTIAL_URI", disabled)
+		if got := axInferenceCredentialURI(agent); got != "" {
+			t.Fatalf("axInferenceCredentialURI(%q) = %q, want empty", disabled, got)
+		}
+	}
+}
+
+func TestAXModeLiteLLMNetworkPolicyAllowsATEEgress(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system"},
+	}
+	hasATEEgressOnPorts := func(np *networkingv1.NetworkPolicy) bool {
+		for _, rule := range np.Spec.Ingress {
+			has4000, has8080 := false, false
+			for _, p := range rule.Ports {
+				if p.Port != nil && p.Port.IntVal == a2aLiteLLMUpstreamPort {
+					has4000 = true
+				}
+				if p.Port != nil && p.Port.IntVal == litellmPort {
+					has8080 = true
+				}
+			}
+			for _, peer := range rule.From {
+				if peer.NamespaceSelector != nil &&
+					peer.NamespaceSelector.MatchLabels[labelMetadataName] == ateSystemNamespace &&
+					peer.PodSelector != nil &&
+					peer.PodSelector.MatchLabels[podLabelApp] == ateEgressAppLabel &&
+					has4000 && has8080 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	t.Setenv("AX_ENABLED", "")
+	if hasATEEgressOnPorts(buildLiteLLMNetworkPolicy(agent, netpolProfile{})) {
+		t.Fatal("non-AX LiteLLM NetworkPolicy must not admit ate-system/atenet-egress")
+	}
+
+	t.Setenv("AX_ENABLED", "true")
+	if !hasATEEgressOnPorts(buildLiteLLMNetworkPolicy(agent, netpolProfile{})) {
+		t.Fatal("AX LiteLLM NetworkPolicy must admit ate-system/atenet-egress on ports 4000 and 8080")
+	}
+}
+
+func TestAXModeSessionRevocationsIdentityAndNATSNetpol(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system"},
+	}
+
+	hasKubeProxyNATSPeer := func(np *networkingv1.NetworkPolicy) bool {
+		for _, peer := range np.Spec.Ingress[0].From {
+			if peer.PodSelector != nil && reflect.DeepEqual(peer.PodSelector.MatchLabels, kubeProxySelector(agent)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Setenv("AX_ENABLED", "")
+	if hasKubeProxyNATSPeer(buildA2ANATSNetworkPolicy(agent)) {
+		t.Fatal("non-AX NATS NetworkPolicy must not admit kube-proxy")
+	}
+	nonAXKP := buildKubeProxyDeployment(agent, "", true, "")
+	for _, v := range nonAXKP.Spec.Template.Spec.Volumes {
+		if v.Name == a2aBusTokenVolume || v.Name == a2aNATSCABundleVolumeName {
+			t.Fatalf("non-AX kube-proxy must not mount volume %s", v.Name)
+		}
+	}
+
+	t.Setenv("AX_ENABLED", "true")
+	if !hasKubeProxyNATSPeer(buildA2ANATSNetworkPolicy(agent)) {
+		t.Fatal("AX NATS NetworkPolicy must admit kube-proxy on port 4222")
+	}
+
+	axKP := buildKubeProxyDeployment(agent, "", true, "")
+	hasBusTokenVol, hasNATSCAVol := false, false
+	for _, v := range axKP.Spec.Template.Spec.Volumes {
+		if v.Name == a2aBusTokenVolume {
+			hasBusTokenVol = true
+		}
+		if v.Name == a2aNATSCABundleVolumeName && v.ConfigMap != nil && v.ConfigMap.Optional != nil && *v.ConfigMap.Optional {
+			hasNATSCAVol = true
+		}
+	}
+	if !hasBusTokenVol || !hasNATSCAVol {
+		t.Fatalf("AX kube-proxy missing bus token (%v) or optional NATS CA (%v) volume", hasBusTokenVol, hasNATSCAVol)
+	}
+
+	id := sessionRevocationsIdentity(agent, agent.Namespace)
+	if len(id.denyPublish) != 0 {
+		t.Fatalf("AX sessionRevocationsIdentity.denyPublish = %v, want empty", id.denyPublish)
+	}
+	for _, wantPub := range []string{
+		"$JS.API.STREAM.INFO.KV_runtime-state",
+		"$JS.API.CONSUMER.CREATE.KV_runtime-state.*.$KV.runtime-state.ax-grant.>",
+		"$JS.API.CONSUMER.DELETE.KV_runtime-state.*",
+		"$JS.FC.KV_runtime-state.>",
+		"$JS.API.DIRECT.GET.KV_runtime-state.$KV.runtime-state.ax-grant.>",
+		"_INBOX.session-revocations.>",
+		"_INBOX.kube-proxy.>",
+	} {
+		found := false
+		for _, got := range id.publish {
+			if got == wantPub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("AX sessionRevocationsIdentity.publish missing %q", wantPub)
+		}
+	}
+	for _, wantSub := range []string{
+		a2aSessionTurnEndSubject,
+		"$KV.runtime-state.ax-grant.>",
+		"_INBOX.session-revocations.>",
+		"_INBOX.kube-proxy.>",
+	} {
+		found := false
+		for _, got := range id.subscribe {
+			if got == wantSub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("AX sessionRevocationsIdentity.subscribe missing %q", wantSub)
+		}
+	}
+	if _, err := renderA2AAuthMap(agent, nil); err != nil {
+		t.Fatalf("renderA2AAuthMap(AX) failed: %v", err)
 	}
 }

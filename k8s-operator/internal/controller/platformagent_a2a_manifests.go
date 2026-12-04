@@ -4046,6 +4046,12 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 			}},
 		},
 	}
+	if axModeEnabled() {
+		// Allow kube-proxy to watch active AX actor grants on NATS port 4222.
+		policy.Spec.Ingress[0].From = append(policy.Spec.Ingress[0].From, networkingv1.NetworkPolicyPeer{
+			PodSelector: &metav1.LabelSelector{MatchLabels: kubeProxySelector(agent)},
+		})
+	}
 	if operator := a2aOperatorNATSPeers(); len(operator) > 0 {
 		policy.Spec.Ingress = append(policy.Spec.Ingress, networkingv1.NetworkPolicyIngressRule{
 			Ports: []networkingv1.NetworkPolicyPort{

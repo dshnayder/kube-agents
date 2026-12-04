@@ -27,6 +27,7 @@ COPY kube-proxy/go.mod kube-proxy/go.sum ./
 RUN go mod download
 
 COPY k8s-api-proxy/ /workspace/k8s-api-proxy/
+COPY a2a/axgrants/ /workspace/a2a/axgrants/
 COPY a2a/lib/ /workspace/a2a/lib/
 COPY a2a/taskcred/ /workspace/a2a/taskcred/
 COPY kube-proxy/ ./

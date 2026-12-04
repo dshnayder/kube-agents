@@ -11,12 +11,15 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -31,6 +34,9 @@ const DefaultSocketPath = "/var/run/credential-proxy/session-revocations.sock"
 // BusUser is this program's principal on the bus, and its inbox prefix. The
 // operator's sessionRevocationsIdentity spells the same name.
 const BusUser = "session-revocations"
+
+// EnvAXGrantsEnabled enables the /ax-grant endpoint when set to "true".
+const EnvAXGrantsEnabled = "A2A_AX_GRANTS_ENABLED"
 
 const (
 	// confirmTimeout bounds the round trip that confirms the subscription.
@@ -50,13 +56,26 @@ type checkAnswer struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// axGrantAnswer is the JSON body returned by /ax-grant.
+type axGrantAnswer struct {
+	OK     bool            `json:"ok"`
+	Reason string          `json:"reason,omitempty"`
+	Grant  *axgrants.Grant `json:"grant,omitempty"`
+}
+
 // Handler serves the check API on set:
 //
 //	GET /check?jti=<jti>&iat=<unix seconds>  200 {"ok":true}, or 403 {"ok":false,"reason":...}
 //	GET /healthz                             200 while subscribed, 503 otherwise
+//	GET /ax-grant?uid=<actor_uid>            501 when AX grants are disabled
 //
 // A malformed query is 400 and any other method 405, each with ok false.
 func Handler(set *Set) http.Handler {
+	return HandlerWithAXGrants(set, nil)
+}
+
+// HandlerWithAXGrants serves the check API and the /ax-grant endpoint backed by watcher.
+func HandlerWithAXGrants(set *Set, watcher *axgrants.Watcher) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -87,6 +106,31 @@ func Handler(set *Set) http.Handler {
 		}
 		answer(w, http.StatusOK, true, "")
 	})
+	mux.HandleFunc("/ax-grant", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			answerAXGrant(w, http.StatusMethodNotAllowed, false, "GET only", nil)
+			return
+		}
+		uid := strings.TrimSpace(r.URL.Query().Get("uid"))
+		if uid == "" {
+			answerAXGrant(w, http.StatusBadRequest, false, "uid is required", nil)
+			return
+		}
+		if watcher == nil {
+			answerAXGrant(w, http.StatusNotImplemented, false, "AX grants watcher is disabled", nil)
+			return
+		}
+		now := time.Now()
+		if set != nil && set.now != nil {
+			now = set.now()
+		}
+		grant, ok, reason := watcher.Lookup(uid, now)
+		if !ok {
+			answerAXGrant(w, http.StatusForbidden, false, reason, nil)
+			return
+		}
+		answerAXGrant(w, http.StatusOK, true, "", &grant)
+	})
 	return mux
 }
 
@@ -95,6 +139,13 @@ func answer(w http.ResponseWriter, status int, ok bool, reason string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(checkAnswer{OK: ok, Reason: reason})
+}
+
+func answerAXGrant(w http.ResponseWriter, status int, ok bool, reason string, grant *axgrants.Grant) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(axGrantAnswer{OK: ok, Reason: reason, Grant: grant})
 }
 
 // ListenSocket listens on a unix socket at path, created 0600: the umask is
@@ -139,6 +190,10 @@ type Config struct {
 	Log         *slog.Logger
 	// Now is the clock (nil is time.Now).
 	Now func() time.Time
+	// AXGrantsEnabled watches ax-grant.> in JetStream KV and serves /ax-grant.
+	AXGrantsEnabled bool
+	// AXGrantsKVBucket overrides axgrants.DefaultKVBucket when non-empty.
+	AXGrantsKVBucket string
 }
 
 // readHeaderTimeout bounds how long the check API waits for a request's
@@ -157,11 +212,16 @@ func Run(ctx context.Context, cfg Config) error {
 	set := NewSet(cfg.MaxLifetime, cfg.Now)
 	log.Info("session revocations starting", "socket", cfg.Socket, "cap", set.Cap(), "maxLifetime", set.maxLifetime)
 
+	var axWatcher *axgrants.Watcher
+	if cfg.AXGrantsEnabled {
+		axWatcher = axgrants.NewWatcher(nil)
+		defer func() { _ = axWatcher.Close() }()
+	}
 	l, err := ListenSocket(cfg.Socket)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.Socket, err)
 	}
-	srv := &http.Server{Handler: Handler(set), ReadHeaderTimeout: readHeaderTimeout}
+	srv := &http.Server{Handler: HandlerWithAXGrants(set, axWatcher), ReadHeaderTimeout: readHeaderTimeout}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
 	defer func() {
@@ -254,6 +314,14 @@ func Run(ctx context.Context, cfg Config) error {
 	// confirms instead.
 	go confirm(nc)
 
+	if axWatcher != nil {
+		bucket := strings.TrimSpace(cfg.AXGrantsKVBucket)
+		if bucket == "" {
+			bucket = axgrants.DefaultKVBucket
+		}
+		go startAXGrantsWatcher(ctx, nc, axWatcher, bucket, log)
+	}
+
 	tick := time.NewTicker(pruneInterval)
 	defer tick.Stop()
 	for {
@@ -268,6 +336,37 @@ func Run(ctx context.Context, cfg Config) error {
 			if n := set.Prune(); n > 0 {
 				log.Debug("forgot expired session turn ends", "forgot", n, "kept", set.Len())
 			}
+		}
+	}
+}
+
+func startAXGrantsWatcher(ctx context.Context, nc *nats.Conn, watcher *axgrants.Watcher, bucket string, log *slog.Logger) {
+	const retryInterval = time.Second
+	for {
+		js, err := jetstream.New(nc)
+		if err == nil {
+			kv, kvErr := js.KeyValue(ctx, bucket)
+			if kvErr == nil {
+				if startErr := watcher.StartWithKV(ctx, kv); startErr == nil {
+					log.Info("watching AX actor grants", "bucket", bucket)
+					return
+				} else {
+					err = startErr
+				}
+			} else {
+				err = kvErr
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		log.Warn("AX grants watcher failed to start; retrying", "bucket", bucket, "err", err)
+		timer := time.NewTimer(retryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 	}
 }
