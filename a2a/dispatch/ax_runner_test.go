@@ -410,8 +410,8 @@ func TestAXProfileRunnerSuccess(t *testing.T) {
 	if !seenGrant {
 		t.Fatal("expected ax-grant.<actorUID> to be present in runtime-state KV during StartProcess")
 	}
-	wantCluster := "project/proj-1/location/us-central1/cluster/prod-1"
-	if g.TargetCluster != wantCluster || g.Namespace != "kube-agents" || g.Profile != "cluster-audit" || g.ActorUID != created.GetStatus().GetActorUid() {
+	wantCluster := "gke_proj-1_us-central1_prod-1"
+	if g.TargetCluster != wantCluster || g.Namespace != "" || g.Profile != "cluster-audit" || g.ActorUID != created.GetStatus().GetActorUid() {
 		t.Fatalf("unexpected grant during execution: %+v", g)
 	}
 

@@ -729,8 +729,10 @@ func (d *Dispatcher) runAX(ctx context.Context, log *slog.Logger, del lib.Delive
 	d.mu.Unlock()
 
 	var targetCluster string
+	targetNamespace := snap.Namespace
 	if h.cluster != nil {
-		targetCluster = fmt.Sprintf(clusterTargetForm, h.cluster.Project, h.cluster.Location, h.cluster.Cluster)
+		targetCluster = fmt.Sprintf("gke_%s_%s_%s", h.cluster.Project, h.cluster.Location, h.cluster.Cluster)
+		targetNamespace = ""
 	}
 	req := AXTaskRequest{
 		Profile:         h.profile,
@@ -741,7 +743,7 @@ func (d *Dispatcher) runAX(ctx context.Context, log *slog.Logger, del lib.Delive
 		CorrelationID:   del.Envelope().CorrelationID,
 		Prompt:          promptFromEnvelope(del.Envelope()),
 		TargetCluster:   targetCluster,
-		TargetNamespace: snap.Namespace,
+		TargetNamespace: targetNamespace,
 		Deadline:        deadline,
 		Envelope:        del.Envelope(),
 	}

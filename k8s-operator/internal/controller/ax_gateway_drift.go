@@ -47,7 +47,8 @@ const (
 	reasonAXGatewayRevisionPendingDrain = "GatewayRevisionPendingDrain"
 	reasonAXGatewaySynced               = "GatewaySynced"
 	axGatewayDriftRequeueInterval       = 15 * time.Second
-	axGatewayRPCTimeout                 = 5 * time.Second
+	axGatewayRPCTimeout                 = 10 * time.Second
+	axGatewayMutateRPCTimeout           = 30 * time.Second
 	axListTasksPageSize                 = int32(500)
 
 	axActorJWTExpirationSecs  = int64(900)
@@ -444,12 +445,12 @@ func (rawProtoCodec) Unmarshal(data []byte, v any) error {
 
 func (rawProtoCodec) Name() string { return "proto" }
 
-func (c *grpcAXTaskClient) invoke(ctx context.Context, method string, reqBytes []byte) ([]byte, error) {
+func (c *grpcAXTaskClient) invoke(ctx context.Context, method string, timeout time.Duration, reqBytes []byte) ([]byte, error) {
 	conn, err := c.getConn()
 	if err != nil {
 		return nil, err
 	}
-	rpcCtx, cancel := context.WithTimeout(ctx, axGatewayRPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	resp := &rawProtoFrame{}
 	err = conn.Invoke(rpcCtx, method, &rawProtoFrame{data: reqBytes}, resp, grpc.ForceCodec(rawProtoCodec{}))
@@ -475,7 +476,7 @@ func (c *grpcAXTaskClient) ListTasks(ctx context.Context, atespace string) ([]*A
 			req = protowire.AppendString(req, pageToken)
 		}
 
-		raw, err := c.invoke(ctx, "/ax.v1alpha1.AX/ListTasks", req)
+		raw, err := c.invoke(ctx, "/ax.v1alpha1.AX/ListTasks", axGatewayRPCTimeout, req)
 		if err != nil {
 			return nil, err
 		}
@@ -492,7 +493,7 @@ func (c *grpcAXTaskClient) ListTasks(ctx context.Context, atespace string) ([]*A
 }
 
 func (c *grpcAXTaskClient) GetTask(ctx context.Context, atespace, name string) (*AXTask, error) {
-	raw, err := c.invoke(ctx, "/ax.v1alpha1.AX/GetTask", encodeNameRequest(atespace, name))
+	raw, err := c.invoke(ctx, "/ax.v1alpha1.AX/GetTask", axGatewayRPCTimeout, encodeNameRequest(atespace, name))
 	if err != nil {
 		return nil, err
 	}
@@ -500,7 +501,7 @@ func (c *grpcAXTaskClient) GetTask(ctx context.Context, atespace, name string) (
 }
 
 func (c *grpcAXTaskClient) DeleteTask(ctx context.Context, atespace, name string) error {
-	_, err := c.invoke(ctx, "/ax.v1alpha1.AX/DeleteTask", encodeNameRequest(atespace, name))
+	_, err := c.invoke(ctx, "/ax.v1alpha1.AX/DeleteTask", axGatewayMutateRPCTimeout, encodeNameRequest(atespace, name))
 	return err
 }
 
@@ -509,7 +510,7 @@ func (c *grpcAXTaskClient) CreateTask(ctx context.Context, task *AXTask) (*AXTas
 	var req []byte
 	req = protowire.AppendTag(req, 1, protowire.BytesType)
 	req = protowire.AppendBytes(req, taskBytes)
-	raw, err := c.invoke(ctx, "/ax.v1alpha1.AX/CreateTask", req)
+	raw, err := c.invoke(ctx, "/ax.v1alpha1.AX/CreateTask", axGatewayMutateRPCTimeout, req)
 	if err != nil {
 		return nil, err
 	}
