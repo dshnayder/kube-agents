@@ -42,42 +42,56 @@ type ProcessResult struct {
 
 // GrantOptions brackets a process run with an active axgrants.Grant in JetStream KV.
 type GrantOptions struct {
-	KV    jetstream.KeyValue
-	Grant axgrants.Grant
+	KV       jetstream.KeyValue
+	Grant    axgrants.Grant
+	Required bool
 }
 
 // RunProcess starts a process inside an AX actor over atenet-router, streams
 // stdin and stdout/stderr with byte-offset reconnect, sends SIGNAL_TERM on
 // context cancellation, and brackets the execution with an axgrants turn grant
 // when grantOpts specifies a KV store and ActorUID.
+// When grantOpts.Required is true, RunProcess refuses to start the process if
+// the KV store is nil, ActorUID is empty, or Put returns an error.
 func (c *Client) RunProcess(
 	ctx context.Context,
 	atespace, actor string,
 	spec ProcessSpec,
 	grantOpts *GrantOptions,
 ) (ProcessResult, error) {
-	if grantOpts != nil && grantOpts.KV != nil && grantOpts.Grant.ActorUID != "" {
-		grant := grantOpts.Grant
-		if grant.ExpiresAt.IsZero() {
-			now := c.now()
-			grant.ExpiresAt = now.Add(c.cfg.GrantTTL)
-			if deadline, ok := ctx.Deadline(); ok && deadline.After(now) {
-				grant.ExpiresAt = deadline
+	if grantOpts != nil {
+		switch {
+		case grantOpts.KV == nil:
+			if grantOpts.Required {
+				return ProcessResult{}, fmt.Errorf("publish AX actor grant for %s: jetstream key-value store is nil", grantOpts.Grant.TaskName)
 			}
-		}
-		if err := axgrants.Put(ctx, grantOpts.KV, grant); err != nil {
-			return ProcessResult{}, fmt.Errorf("publish AX actor grant for %s: %w", grant.TaskName, err)
-		}
-		defer func() {
-			delCtx, cancel := context.WithTimeout(context.Background(), c.cfg.GrantCleanupTimeout)
-			defer cancel()
-			if delErr := axgrants.Delete(delCtx, grantOpts.KV, grant.ActorUID); delErr != nil && c.cfg.Logger != nil {
-				c.cfg.Logger.Warn("failed to delete AX actor grant",
-					"actor_uid", grant.ActorUID,
-					"task", grant.TaskName,
-					"err", delErr)
+		case grantOpts.Grant.ActorUID == "":
+			if grantOpts.Required {
+				return ProcessResult{}, fmt.Errorf("publish AX actor grant for %s: actor_uid is empty", grantOpts.Grant.TaskName)
 			}
-		}()
+		default:
+			grant := grantOpts.Grant
+			if grant.ExpiresAt.IsZero() {
+				now := c.now()
+				grant.ExpiresAt = now.Add(c.cfg.GrantTTL)
+				if deadline, ok := ctx.Deadline(); ok && deadline.After(now) {
+					grant.ExpiresAt = deadline
+				}
+			}
+			if err := axgrants.Put(ctx, grantOpts.KV, grant); err != nil {
+				return ProcessResult{}, fmt.Errorf("publish AX actor grant for %s: %w", grant.TaskName, err)
+			}
+			defer func() {
+				delCtx, cancel := context.WithTimeout(context.Background(), c.cfg.GrantCleanupTimeout)
+				defer cancel()
+				if delErr := axgrants.Delete(delCtx, grantOpts.KV, grant.ActorUID); delErr != nil && c.cfg.Logger != nil {
+					c.cfg.Logger.Warn("failed to delete AX actor grant",
+						"actor_uid", grant.ActorUID,
+						"task", grant.TaskName,
+						"err", delErr)
+				}
+			}()
+		}
 	}
 
 	targetHeader := atespace + "/" + actor

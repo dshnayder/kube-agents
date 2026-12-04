@@ -93,6 +93,7 @@ type AXSessionSpawnerConfig struct {
 	TaskDeadline           time.Duration
 	Bus                    *lib.Client
 	RuntimeStateKV         jetstream.KeyValue
+	RequireGrants          bool
 	Client                 *axexec.Client
 	Logger                 *slog.Logger
 	Now                    func() time.Time
@@ -940,13 +941,14 @@ func (s *AXSessionSpawner) executeTurn(ctx context.Context, runner *axSessionRun
 	envelopeBytes = append(envelopeBytes, '\n')
 
 	var grantOpts *axexec.GrantOptions
-	if s.cfg.RuntimeStateKV != nil && actorUID != "" {
+	if s.cfg.RuntimeStateKV != nil || s.cfg.RequireGrants {
 		expiresAt := s.now().Add(s.cfg.TaskDeadline)
 		if dl, ok := ctx.Deadline(); ok && dl.After(s.now()) {
 			expiresAt = dl
 		}
 		grantOpts = &axexec.GrantOptions{
-			KV: s.cfg.RuntimeStateKV,
+			KV:       s.cfg.RuntimeStateKV,
+			Required: true,
 			Grant: axgrants.Grant{
 				ActorUID:  actorUID,
 				TaskName:  runner.axTaskName,

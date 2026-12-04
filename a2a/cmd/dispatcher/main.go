@@ -366,14 +366,15 @@ func serve(ctx context.Context, log *slog.Logger, s settings, kube kubernetes.In
 	if s.axCfg != nil {
 		axCfg := *s.axCfg
 		axCfg.Bus = client
+		axCfg.RequireGrants = true
 		axCfg.Logger = log
 		if js, jerr := jetstream.New(client.Conn()); jerr == nil {
-			if kv, kerr := js.KeyValue(ctx, axgrants.DefaultKVBucket); kerr == nil {
-				axCfg.GrantKV = kv
-			} else {
-				log.Warn("failed to bind AX grants KV bucket; continuing without grant publishing",
+			kv, kerr := axgrants.BindLazyKV(ctx, js, axgrants.DefaultKVBucket, axgrants.WithLogger(log))
+			if kerr != nil {
+				log.Warn("failed to bind AX grants KV bucket at startup; will retry lazily on AX turns",
 					"bucket", axgrants.DefaultKVBucket, "err", kerr)
 			}
+			axCfg.GrantKV = kv
 		}
 		axRunner, err := dispatch.NewAXProfileRunner(axCfg)
 		if err != nil {

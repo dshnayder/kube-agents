@@ -36,6 +36,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
 
+	"github.com/gke-labs/kube-agents/a2a/axgrants"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
@@ -706,7 +707,12 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 		return nil, err
 	}
 	if b.axExec != nil {
-		b.axExec.setHistoryKV(b.kv)
+		b.axExec.setHistoryKV(axgrants.NewLazyKV(
+			b.js,
+			b.cfg.KVBucket,
+			axgrants.WithInitialKV(b.kv),
+			axgrants.WithLogger(b.cfg.Logger),
+		))
 	}
 	if err := b.listenActivity(); err != nil {
 		b.close()

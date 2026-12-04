@@ -797,16 +797,17 @@ func buildAXSessionSpawner(
 		SessionTTL:             sessionTTL,
 		TaskDeadline:           cfg.TaskDeadline,
 		Bus:                    client,
+		RequireGrants:          true,
 		Logger:                 log,
 	}
 	if client != nil && client.Conn() != nil {
 		if js, jerr := jetstream.New(client.Conn()); jerr == nil {
-			if kv, kerr := js.KeyValue(ctx, axgrants.DefaultKVBucket); kerr == nil {
-				axCfg.RuntimeStateKV = kv
-			} else if log != nil {
-				log.Warn("failed to bind AX runtime-state KV bucket; continuing with in-memory history and without grant publishing",
+			kv, kerr := axgrants.BindLazyKV(ctx, js, axgrants.DefaultKVBucket, axgrants.WithLogger(log))
+			if kerr != nil && log != nil {
+				log.Warn("failed to bind AX runtime-state KV bucket at startup; will retry lazily on AX turns",
 					"bucket", axgrants.DefaultKVBucket, "err", kerr)
 			}
+			axCfg.RuntimeStateKV = kv
 		}
 	}
 	spawner, err := gateway.NewAXSessionSpawner(axCfg)

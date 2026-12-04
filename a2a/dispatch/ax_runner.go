@@ -97,6 +97,7 @@ type AXProfileRunnerConfig struct {
 	OrphanTTL              time.Duration
 	Bus                    *lib.Client
 	GrantKV                jetstream.KeyValue
+	RequireGrants          bool
 	Client                 *axexec.Client
 	Logger                 *slog.Logger
 	Now                    func() time.Time
@@ -470,13 +471,14 @@ func (r *AXProfileRunner) Execute(ctx context.Context, req AXTaskRequest) error 
 	envelopeBytes = append(envelopeBytes, '\n')
 
 	var grantOpts *axexec.GrantOptions
-	if r.cfg.GrantKV != nil && actorUID != "" {
+	if r.cfg.GrantKV != nil || r.cfg.RequireGrants {
 		expiresAt := req.Deadline
 		if expiresAt.IsZero() {
 			expiresAt = r.cfg.Now().Add(time.Hour)
 		}
 		grantOpts = &axexec.GrantOptions{
-			KV: r.cfg.GrantKV,
+			KV:       r.cfg.GrantKV,
+			Required: true,
 			Grant: axgrants.Grant{
 				ActorUID:      actorUID,
 				TaskName:      axTaskName,

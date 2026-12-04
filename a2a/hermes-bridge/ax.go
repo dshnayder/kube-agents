@@ -748,9 +748,10 @@ func (e *axExecutor) execInActor(ctx context.Context, atespace, targetTask, acto
 	e.applyGKEEnv(env)
 
 	var grantOpts *axexec.GrantOptions
-	if kv := e.getHistoryKV(); kv != nil && actorUID != "" {
+	if kv := e.getHistoryKV(); kv != nil {
 		grantOpts = &axexec.GrantOptions{
-			KV: kv,
+			KV:       kv,
+			Required: true,
 			Grant: axgrants.Grant{
 				ActorUID:  actorUID,
 				TaskName:  targetTask,

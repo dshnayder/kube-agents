@@ -1,0 +1,89 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Defense-in-depth Kubernetes NetworkPolicy for ATE gvisor-pool worker pods.
+#
+# Apply this manifest manually as a cluster administrator. The kube-agents
+# operator does not create or modify resources in the ate-system namespace.
+#
+# This policy restricts worker pod egress to three destinations:
+#   1. Control-plane and gateway pods inside the ate-system namespace.
+#   2. Cluster DNS (kube-dns in kube-system and GKE NodeLocal DNSCache).
+#   3. Google Cloud Storage and Artifact Registry over HTTPS (TCP 443).
+#
+# All direct traffic to RFC 1918 cluster networks, Link-Local addresses, and
+# the GCE metadata server (169.254.169.254/32) is blocked at the pod network
+# layer. Agents reach kube-proxy and credential-proxy only through ATE gateways.
+#
+# Before you apply this policy:
+#   - Verify the podSelector labels against your ate-system gvisor-pool pods.
+#   - Replace the external HTTPS ipBlock with your Private Google Access range
+#     (199.36.153.4/30 for restricted.googleapis.com or 199.36.153.8/30 for
+#     private.googleapis.com) or your VPC Private Service Connect CIDR.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ate-gvisor-worker-egress
+  namespace: ate-system
+  labels:
+    app.kubernetes.io/part-of: kube-agents
+    app.kubernetes.io/component: ate-worker-egress-policy
+spec:
+  podSelector:
+    matchLabels:
+      ate.dev/pool: gvisor-pool
+  policyTypes:
+    - Egress
+  egress:
+    # Allow egress to ATE control-plane services and gateways in ate-system.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector: {}
+
+    # Allow DNS queries to kube-dns in kube-system.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # Allow DNS queries to GKE NodeLocal DNSCache when enabled on nodes.
+    - to:
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # Allow HTTPS to GCS and Artifact Registry via Private Google Access VIPs.
+    # Tighten or extend this list to match your cluster's Google APIs egress path.
+    - to:
+        - ipBlock:
+            cidr: 199.36.153.4/30
+        - ipBlock:
+            cidr: 199.36.153.8/30
+      ports:
+        - protocol: TCP
+          port: 443

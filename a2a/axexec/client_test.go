@@ -530,6 +530,117 @@ func TestRunProcessStreamReconnectAndGrantBracket(t *testing.T) {
 	}
 }
 
+type staticBinder struct {
+	mu  sync.Mutex
+	kv  jetstream.KeyValue
+	err error
+}
+
+func (b *staticBinder) KeyValue(_ context.Context, _ string) (jetstream.KeyValue, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.kv, b.err
+}
+
+func (b *staticBinder) set(kv jetstream.KeyValue, err error) {
+	b.mu.Lock()
+	b.kv = kv
+	b.err = err
+	b.mu.Unlock()
+}
+
+func TestRunProcessFailsClosedOnGrantError(t *testing.T) {
+	cl, _, fakeProc := startTestClient(t)
+	realKV := startTestKV(t)
+	binder := &staticBinder{err: nats.ErrPermissionViolation}
+
+	lazyKV, err := axgrants.BindLazyKV(
+		context.Background(),
+		binder,
+		axgrants.DefaultKVBucket,
+		axgrants.WithInitialAttempts(1),
+	)
+	if !errors.Is(err, nats.ErrPermissionViolation) {
+		t.Fatalf("BindLazyKV err = %v, want ErrPermissionViolation", err)
+	}
+
+	// Put error must fail closed before StartProcess is called.
+	_, err = cl.RunProcess(
+		context.Background(),
+		"default",
+		"actor-1",
+		ProcessSpec{Command: []string{"/bin/echo", "hi"}},
+		&GrantOptions{
+			KV:       lazyKV,
+			Required: true,
+			Grant: axgrants.Grant{
+				ActorUID: "uid-actor-fail-closed",
+				TaskName: "task-fail-closed",
+			},
+		},
+	)
+	if !errors.Is(err, nats.ErrPermissionViolation) {
+		t.Fatalf("RunProcess err = %v, want ErrPermissionViolation", err)
+	}
+
+	// Required grant with nil KV or empty ActorUID must also fail closed.
+	if _, err := cl.RunProcess(
+		context.Background(),
+		"default",
+		"actor-1",
+		ProcessSpec{Command: []string{"/bin/echo", "hi"}},
+		&GrantOptions{Required: true, Grant: axgrants.Grant{ActorUID: "uid-1", TaskName: "task-nil-kv"}},
+	); err == nil {
+		t.Fatal("RunProcess with Required=true and nil KV must fail closed")
+	}
+	if _, err := cl.RunProcess(
+		context.Background(),
+		"default",
+		"actor-1",
+		ProcessSpec{Command: []string{"/bin/echo", "hi"}},
+		&GrantOptions{KV: realKV, Required: true, Grant: axgrants.Grant{TaskName: "task-empty-uid"}},
+	); err == nil {
+		t.Fatal("RunProcess with Required=true and empty ActorUID must fail closed")
+	}
+
+	fakeProc.mu.Lock()
+	startsBeforeRecovery := fakeProc.nextID
+	fakeProc.mu.Unlock()
+	if startsBeforeRecovery != 0 {
+		t.Fatalf("StartProcess calls before recovery = %d, want 0", startsBeforeRecovery)
+	}
+
+	// Once NATS permissions recover, LazyKV binds on the next turn and runs cleanly.
+	binder.set(realKV, nil)
+	fakeProc.stdout = []byte("recovered\n")
+	res, err := cl.RunProcess(
+		context.Background(),
+		"default",
+		"actor-1",
+		ProcessSpec{Command: []string{"/bin/echo", "hi"}},
+		&GrantOptions{
+			KV:       lazyKV,
+			Required: true,
+			Grant: axgrants.Grant{
+				ActorUID: "uid-actor-fail-closed",
+				TaskName: "task-fail-closed",
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("RunProcess after recovery: %v", err)
+	}
+	if string(res.Stdout) != "recovered\n" {
+		t.Fatalf("stdout = %q, want %q", string(res.Stdout), "recovered\n")
+	}
+	fakeProc.mu.Lock()
+	startsAfterRecovery := fakeProc.nextID
+	fakeProc.mu.Unlock()
+	if startsAfterRecovery != 1 {
+		t.Fatalf("StartProcess calls after recovery = %d, want 1", startsAfterRecovery)
+	}
+}
+
 func TestReapExpiredTasks(t *testing.T) {
 	cl, fakeAX, _ := startTestClient(t)
 	now := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
