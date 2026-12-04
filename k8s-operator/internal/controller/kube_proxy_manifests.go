@@ -284,7 +284,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 
 	tlsCertPath := kubeProxyTLSMountPath + "/tls.crt"
 	tlsKeyPath := kubeProxyTLSMountPath + "/tls.key"
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		tlsCertPath = axServiceDNSCertFile
 		tlsKeyPath = axServiceDNSCertFile
 	}
@@ -312,7 +312,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		// without the gate's own variables.
 		{Name: kubeProxyPlatformNamespaceEnv, Value: agent.Namespace},
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		envVars = append(envVars,
 			corev1.EnvVar{Name: kubeProxyAuthModeEnv, Value: axKubeProxyAuthMode},
 			corev1.EnvVar{Name: kubeProxyJWTIssuerEnv, Value: axOIDCIssuerURL},
@@ -321,7 +321,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 			corev1.EnvVar{Name: kubeProxyJWTRequiredSubPrefixEnv, Value: axOIDCRequiredSubPrefix},
 			corev1.EnvVar{Name: kubeProxyJWTPartitionClaimEnv, Value: axOIDCPartitionClaim},
 			corev1.EnvVar{Name: kubeProxyJWTUIDClaimEnv, Value: axOIDCUIDClaim},
-			corev1.EnvVar{Name: kubeProxyJWTAllowedPartitionsEnv, Value: axDefaultAtespace},
+			corev1.EnvVar{Name: kubeProxyJWTAllowedPartitionsEnv, Value: axAtespaceFor(agent)},
 			corev1.EnvVar{Name: kubeProxyPartitionByCallerEnv, Value: axKubeProxyPartitionByCaller},
 			corev1.EnvVar{Name: kubeProxyExtraProtectedLogNamespacesEnv, Value: axExtraProtectedLogNamespaces},
 			corev1.EnvVar{Name: kubeProxyAXGrantNATSURLEnv, Value: a2aNATSClientURL(agent)},
@@ -367,7 +367,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 
 	var volumeMounts []corev1.VolumeMount
 	var volumes []corev1.Volume
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		natsCA := a2aNATSCABundleVolume(agent)
 		natsCA.ConfigMap.Optional = ptr.To(true)
 		volumeMounts = []corev1.VolumeMount{
@@ -594,7 +594,7 @@ func buildKubeProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networking
 			PodSelector: &metav1.LabelSelector{MatchLabels: a2aSessionPodSelector()},
 		})
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		callers = append(callers, networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{labelMetadataName: ateSystemNamespace},
@@ -848,7 +848,7 @@ func buildKubeProxyPodReadRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbacv
 func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, otlpEndpoint string, otlpDisabled bool, profileRead credentialProxyProfileRead) (kubeProxyProfileState, error) {
 	none := kubeProxyProfileState{}
 	var tlsHash string
-	if !axModeEnabled() {
+	if !effectiveAXEnabled(agent) {
 		var err error
 		tlsHash, err = r.ensureKubeProxyTLSSecret(ctx, agent)
 		if err != nil {

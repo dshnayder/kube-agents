@@ -737,11 +737,7 @@ func newTestAXExecWithConfig(t *testing.T, axAddr, routerAddr string, mtls *test
 	if err != nil {
 		t.Fatalf("newAXExecutor: %v", err)
 	}
-	exec.resumeInitialBackoff = 5 * time.Millisecond
-	exec.resumeMaxBackoff = 20 * time.Millisecond
-	exec.readyPollInterval = 5 * time.Millisecond
-	exec.reResumeInterval = 20 * time.Millisecond
-	exec.getProcessPollInterval = 5 * time.Millisecond
+	exec.client.SetTiming(5*time.Millisecond, 20*time.Millisecond, 5*time.Millisecond, 20*time.Millisecond, 5*time.Millisecond)
 	t.Cleanup(func() { _ = exec.Close() })
 	return exec
 }
@@ -1341,9 +1337,7 @@ func TestAX_EndToEndBridgeNoRouteLostNote(t *testing.T) {
 		CapabilityOptional: true,
 	}
 	_, stop := startBridgeConfig(t, cfg, func(b *Bridge) {
-		b.axExec.resumeInitialBackoff = 5 * time.Millisecond
-		b.axExec.readyPollInterval = 5 * time.Millisecond
-		b.axExec.getProcessPollInterval = 5 * time.Millisecond
+		b.axExec.client.SetTiming(5*time.Millisecond, 0, 5*time.Millisecond, 0, 5*time.Millisecond)
 	})
 	defer stop()
 
@@ -1694,9 +1688,7 @@ func TestAX_SessionModeReapsExpiredAndProtectsSharedAndActive(t *testing.T) {
 	fakeAX.mu.Unlock()
 
 	// Mark activeName as having an in-flight turn.
-	exec.lifecycleMu.Lock()
-	exec.activeTurns["default/"+activeName] = 1
-	exec.lifecycleMu.Unlock()
+	exec.client.AcquireTurn("default", activeName)
 
 	exec.reapExpiredTasks(context.Background())
 

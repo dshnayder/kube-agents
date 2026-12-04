@@ -4046,7 +4046,7 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 			}},
 		},
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		// Allow kube-proxy to watch active AX actor grants on NATS port 4222.
 		policy.Spec.Ingress[0].From = append(policy.Spec.Ingress[0].From, networkingv1.NetworkPolicyPeer{
 			PodSelector: &metav1.LabelSelector{MatchLabels: kubeProxySelector(agent)},
@@ -8205,7 +8205,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// mounted for the gateway alone, which signs session turn credentials
 	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).
 	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		dep.Spec.Template.Spec.Containers = append(dep.Spec.Template.Spec.Containers, buildAXGatewayBridgeContainer(agent))
 		dep.Spec.Template.Spec.Volumes = append(dep.Spec.Template.Spec.Volumes,
 			buildServiceDNSClusterTrustBundleVolume(),
@@ -9212,7 +9212,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if err := r.applyA2AAgentDoor(ctx, agent); err != nil {
 		return state, err
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		if err := r.deleteStaleAXSandboxBroker(ctx, agent); err != nil {
 			return state, err
 		}

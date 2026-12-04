@@ -119,7 +119,7 @@ func buildA2AGatewayEgressPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs, d
 		},
 		publicHTTPSEgressRule(),
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		egress = append(egress, axGatewayEgressRules()...)
 	}
 	// The proxy's rules last (spec.proxy.egress): the gateway is given

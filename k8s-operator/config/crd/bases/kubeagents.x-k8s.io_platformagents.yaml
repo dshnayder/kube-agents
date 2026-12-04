@@ -39,6 +39,45 @@ spec:
             spec:
               description: spec defines the desired state of PlatformAgent
               properties:
+                ax:
+                  description: AX overrides operator defaults for the AX execution backend.
+                  properties:
+                    agentGatewayName:
+                      description:
+                        AgentGatewayName sets the AX Gateway name bound to
+                        agent tasks.
+                      type: string
+                    atespace:
+                      description:
+                        Atespace sets the Agent Substrate namespace for AX
+                        tasks.
+                      type: string
+                    inferenceCredentialURI:
+                      description: |-
+                        InferenceCredentialURI sets the ate-secret URI for inference API key injection.
+                        Set to "off" or "none" to disable injection.
+                      type: string
+                    sessionTTL:
+                      description:
+                        SessionTTL sets the idle duration before the reaper
+                        deletes a managed AX task.
+                      type: string
+                    taskCPU:
+                      description: TaskCPU sets the CPU limit for created AX tasks.
+                      type: string
+                    taskMemory:
+                      description: TaskMemory sets the memory limit for created AX tasks.
+                      type: string
+                    taskMode:
+                      description:
+                        'TaskMode sets the AX task isolation mode: "shared",
+                        "session", or "ephemeral".'
+                      enum:
+                        - shared
+                        - session
+                        - ephemeral
+                      type: string
+                  type: object
                 deployment:
                   description: Deployment abstracts the Kubernetes Pod/Deployment configuration.
                   properties:
@@ -9370,6 +9409,16 @@ spec:
                         instead, so no "latest" default is persisted on the CR.
                       type: string
                   type: object
+                executionBackend:
+                  description: |-
+                    ExecutionBackend selects the runtime backend for agent execution.
+                    Valid values are "pods", "agent-sandbox", and "ax".
+                    When empty, the operator uses its AX_ENABLED cluster default.
+                  enum:
+                    - pods
+                    - agent-sandbox
+                    - ax
+                  type: string
                 harness:
                   description:
                     Harness configures the core execution environment and

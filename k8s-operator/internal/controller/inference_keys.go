@@ -972,7 +972,7 @@ func (r *PlatformAgentReconciler) ensureInferenceKey(ctx context.Context, agent 
 	}
 	if err == nil && existing != nil {
 		if current := string(existing.Data[inferenceKeyDataKey]); wellFormedInferenceKey(current) {
-			if axModeEnabled() && existing.Labels[axCredentialLabelKey] != axCredentialLabelValue {
+			if effectiveAXEnabled(agent) && existing.Labels[axCredentialLabelKey] != axCredentialLabelValue {
 				if existing.Labels == nil {
 					existing.Labels = map[string]string{}
 				}
@@ -991,7 +991,7 @@ func (r *PlatformAgentReconciler) ensureInferenceKey(ctx context.Context, agent 
 			existing.Data = map[string][]byte{}
 		}
 		existing.Data[inferenceKeyDataKey] = []byte(fresh)
-		if axModeEnabled() {
+		if effectiveAXEnabled(agent) {
 			if existing.Labels == nil {
 				existing.Labels = map[string]string{}
 			}
@@ -1009,7 +1009,7 @@ func (r *PlatformAgentReconciler) ensureInferenceKey(ctx context.Context, agent 
 	}
 	labels := a2aLabels(agent, inferenceKeyComponent)
 	labels[inferenceKeyClassLabel] = c.name
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		labels[axCredentialLabelKey] = axCredentialLabelValue
 	}
 	secret := &corev1.Secret{

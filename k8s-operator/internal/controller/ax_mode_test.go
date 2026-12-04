@@ -856,3 +856,136 @@ func TestAXModeSessionRevocationsIdentityAndNATSNetpol(t *testing.T) {
 		t.Fatalf("renderA2AAuthMap(AX) failed: %v", err)
 	}
 }
+
+func TestAXExecutionBackendOptInAndOverrides(t *testing.T) {
+	baseAgent := func(backend string, axSpec *agentv1alpha1.AXBackendSpec) *agentv1alpha1.PlatformAgent {
+		return &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system"},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				ExecutionBackend: backend,
+				AX:               axSpec,
+			},
+		}
+	}
+
+	t.Run("pods and agent-sandbox disable AX rendering even when AX_ENABLED=true", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "true")
+		for _, backend := range []string{agentv1alpha1.ExecutionBackendPods, agentv1alpha1.ExecutionBackendAgentSandbox} {
+			agent := baseAgent(backend, nil)
+			if effectiveAXEnabled(agent) {
+				t.Fatalf("effectiveAXEnabled(%q) = true, want false", backend)
+			}
+			if err := validateAXBackend(agent); err != nil {
+				t.Fatalf("validateAXBackend(%q) = %v, want nil", backend, err)
+			}
+			dep := buildA2AGatewayDeployment(agent)
+			for _, c := range dep.Spec.Template.Spec.Containers {
+				if c.Name == a2aBridgeContainerName {
+					t.Fatalf("backend %q must not inject AX bridge container into A2A gateway", backend)
+				}
+			}
+			kp := buildKubeProxyDeployment(agent, "", true, "")
+			for _, e := range kp.Spec.Template.Spec.Containers[0].Env {
+				if e.Name == kubeProxyAuthModeEnv {
+					t.Fatalf("backend %q must not set %s on kube-proxy", backend, kubeProxyAuthModeEnv)
+				}
+			}
+			if got := a2aCalloutReplicasFor(agent); got != 2 {
+				t.Fatalf("a2aCalloutReplicasFor(%q) = %d, want 2", backend, got)
+			}
+			if got := a2aVerifierReplicasFor(agent); got != 2 {
+				t.Fatalf("a2aVerifierReplicasFor(%q) = %d, want 2", backend, got)
+			}
+		}
+	})
+
+	t.Run("ax backend with AX_ENABLED=true renders AX mode and honors Spec.AX overrides", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "true")
+		agent := baseAgent(agentv1alpha1.ExecutionBackendAX, &agentv1alpha1.AXBackendSpec{
+			Atespace:               "custom-space",
+			AgentGatewayName:       "custom-agent-gw",
+			TaskMode:               "ephemeral",
+			SessionTTL:             "6h",
+			InferenceCredentialURI: "ate-secret://k8s.io/custom-space/kubeagents-system/my-key/api-key",
+			TaskCPU:                "2",
+			TaskMemory:             "4Gi",
+		})
+		if !effectiveAXEnabled(agent) {
+			t.Fatal("effectiveAXEnabled(ax) = false, want true")
+		}
+		if err := validateAXBackend(agent); err != nil {
+			t.Fatalf("validateAXBackend(ax) = %v, want nil", err)
+		}
+
+		dep := buildA2AGatewayDeployment(agent)
+		var bridge *corev1.Container
+		for i := range dep.Spec.Template.Spec.Containers {
+			if dep.Spec.Template.Spec.Containers[i].Name == a2aBridgeContainerName {
+				bridge = &dep.Spec.Template.Spec.Containers[i]
+				break
+			}
+		}
+		if bridge == nil {
+			t.Fatalf("expected %s container when executionBackend=ax", a2aBridgeContainerName)
+		}
+		envByName := map[string]string{}
+		for _, e := range bridge.Env {
+			envByName[e.Name] = e.Value
+		}
+		wantEnv := map[string]string{
+			"AX_ATESPACE":                 "custom-space",
+			"AX_AGENT_GATEWAY_NAME":       "custom-agent-gw",
+			"AX_TASK_MODE":                "ephemeral",
+			"AX_SESSION_TTL":              "6h",
+			"AX_INFERENCE_CREDENTIAL_URI": "ate-secret://k8s.io/custom-space/kubeagents-system/my-key/api-key",
+			"AX_TASK_CPU":                 "2",
+			"AX_TASK_MEMORY":              "4Gi",
+		}
+		for k, want := range wantEnv {
+			if got := envByName[k]; got != want {
+				t.Errorf("bridge env %s = %q, want %q", k, got, want)
+			}
+		}
+
+		kp := buildKubeProxyDeployment(agent, "", true, "")
+		kpEnv := map[string]string{}
+		for _, e := range kp.Spec.Template.Spec.Containers[0].Env {
+			kpEnv[e.Name] = e.Value
+		}
+		if got := kpEnv[kubeProxyJWTAllowedPartitionsEnv]; got != "custom-space" {
+			t.Errorf("kube-proxy %s = %q, want custom-space", kubeProxyJWTAllowedPartitionsEnv, got)
+		}
+
+		// Verify spec.ax.inferenceCredentialURI "off" disables injection even when env is set.
+		t.Setenv("AX_INFERENCE_CREDENTIAL_URI", "ate-secret://k8s.io/env/ns/sec/key")
+		agentOff := baseAgent(agentv1alpha1.ExecutionBackendAX, &agentv1alpha1.AXBackendSpec{
+			InferenceCredentialURI: "off",
+		})
+		if got := axInferenceCredentialURI(agentOff); got != "" {
+			t.Errorf("axInferenceCredentialURI(spec off) = %q, want empty", got)
+		}
+	})
+
+	t.Run("ax backend without AX_ENABLED=true fails validation", func(t *testing.T) {
+		t.Setenv("AX_ENABLED", "")
+		agent := baseAgent(agentv1alpha1.ExecutionBackendAX, nil)
+		if effectiveAXEnabled(agent) {
+			t.Fatal("effectiveAXEnabled(ax without AX_ENABLED) = true, want false")
+		}
+		if err := validateAXBackend(agent); err == nil {
+			t.Fatal("validateAXBackend(ax without AX_ENABLED) = nil, want error")
+		}
+	})
+
+	t.Run("empty executionBackend preserves AX_ENABLED behavior", func(t *testing.T) {
+		agent := baseAgent("", nil)
+		t.Setenv("AX_ENABLED", "")
+		if effectiveAXEnabled(agent) {
+			t.Fatal("effectiveAXEnabled(empty, AX_ENABLED='') = true, want false")
+		}
+		t.Setenv("AX_ENABLED", "true")
+		if !effectiveAXEnabled(agent) {
+			t.Fatal("effectiveAXEnabled(empty, AX_ENABLED='true') = false, want true")
+		}
+	})
+}

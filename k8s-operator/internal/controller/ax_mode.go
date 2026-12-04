@@ -126,6 +126,41 @@ func axModeEnabled() bool {
 	return os.Getenv(axEnabledEnvVar) == "true"
 }
 
+const reasonAXBackendUnavailable = "AXBackendUnavailable"
+
+// effectiveAXEnabled returns true when the operator renders AX manifests for agent.
+// Explicit spec.executionBackend values ("pods" or "agent-sandbox") override AX_ENABLED=true.
+// An empty spec.executionBackend falls back to the operator AX_ENABLED setting.
+func effectiveAXEnabled(agent *agentv1alpha1.PlatformAgent) bool {
+	if agent != nil {
+		switch strings.TrimSpace(agent.Spec.ExecutionBackend) {
+		case agentv1alpha1.ExecutionBackendPods, agentv1alpha1.ExecutionBackendAgentSandbox:
+			return false
+		case agentv1alpha1.ExecutionBackendAX:
+			return axModeEnabled()
+		}
+	}
+	return axModeEnabled()
+}
+
+// validateAXBackend returns an error when agent requests the "ax" execution
+// backend on an operator running without AX_ENABLED=true.
+func validateAXBackend(agent *agentv1alpha1.PlatformAgent) error {
+	if agent != nil && strings.TrimSpace(agent.Spec.ExecutionBackend) == agentv1alpha1.ExecutionBackendAX && !axModeEnabled() {
+		return fmt.Errorf("spec.executionBackend %q requires operator %s=true", agentv1alpha1.ExecutionBackendAX, axEnabledEnvVar)
+	}
+	return nil
+}
+
+func axAtespaceFor(agent *agentv1alpha1.PlatformAgent) string {
+	if agent != nil && agent.Spec.AX != nil {
+		if v := strings.TrimSpace(agent.Spec.AX.Atespace); v != "" {
+			return v
+		}
+	}
+	return axDefaultAtespace
+}
+
 func axServerAddr() string {
 	if v := strings.TrimSpace(os.Getenv(axServerAddrEnvVar)); v != "" {
 		return v
@@ -147,11 +182,29 @@ func axAgentGatewayName() string {
 	return axDefaultAgentGatewayName
 }
 
+func axAgentGatewayNameFor(agent *agentv1alpha1.PlatformAgent) string {
+	if agent != nil && agent.Spec.AX != nil {
+		if v := strings.TrimSpace(agent.Spec.AX.AgentGatewayName); v != "" {
+			return v
+		}
+	}
+	return axAgentGatewayName()
+}
+
 func axTaskCPU() string {
 	if v := strings.TrimSpace(os.Getenv(axTaskCPUEnvVar)); v != "" {
 		return v
 	}
 	return axDefaultTaskCPU
+}
+
+func axTaskCPUFor(agent *agentv1alpha1.PlatformAgent) string {
+	if agent != nil && agent.Spec.AX != nil {
+		if v := strings.TrimSpace(agent.Spec.AX.TaskCPU); v != "" {
+			return v
+		}
+	}
+	return axTaskCPU()
 }
 
 func axTaskMemory() string {
@@ -161,6 +214,15 @@ func axTaskMemory() string {
 	return axDefaultTaskMemory
 }
 
+func axTaskMemoryFor(agent *agentv1alpha1.PlatformAgent) string {
+	if agent != nil && agent.Spec.AX != nil {
+		if v := strings.TrimSpace(agent.Spec.AX.TaskMemory); v != "" {
+			return v
+		}
+	}
+	return axTaskMemory()
+}
+
 func axTaskMode() string {
 	if v := strings.TrimSpace(os.Getenv(axTaskModeEnvVar)); v != "" {
 		return v
@@ -168,11 +230,29 @@ func axTaskMode() string {
 	return axDefaultTaskMode
 }
 
+func axTaskModeFor(agent *agentv1alpha1.PlatformAgent) string {
+	if agent != nil && agent.Spec.AX != nil {
+		if v := strings.TrimSpace(agent.Spec.AX.TaskMode); v != "" {
+			return v
+		}
+	}
+	return axTaskMode()
+}
+
 func axSessionTTL() string {
 	if v := strings.TrimSpace(os.Getenv(axSessionTTLEnvVar)); v != "" {
 		return v
 	}
 	return axDefaultSessionTTL
+}
+
+func axSessionTTLFor(agent *agentv1alpha1.PlatformAgent) string {
+	if agent != nil && agent.Spec.AX != nil {
+		if v := strings.TrimSpace(agent.Spec.AX.SessionTTL); v != "" {
+			return v
+		}
+	}
+	return axSessionTTL()
 }
 
 func resolveAXAgentImage(agentImage string) string {
@@ -183,8 +263,16 @@ func resolveAXAgentImage(agentImage string) string {
 }
 
 // axInferenceCredentialURI returns the ate-secret URI for AX inference key injection.
-// Setting AX_INFERENCE_CREDENTIAL_URI to "off" or "none" disables injection.
+// Setting spec.ax.inferenceCredentialURI or AX_INFERENCE_CREDENTIAL_URI to "off" or "none" disables injection.
 func axInferenceCredentialURI(agent *agentv1alpha1.PlatformAgent) string {
+	if agent != nil && agent.Spec.AX != nil {
+		if v := strings.TrimSpace(agent.Spec.AX.InferenceCredentialURI); v != "" {
+			if strings.EqualFold(v, "off") || strings.EqualFold(v, "none") {
+				return ""
+			}
+			return v
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv(axInferenceCredentialURIEnvVar)); v != "" {
 		if strings.EqualFold(v, "off") || strings.EqualFold(v, "none") {
 			return ""
@@ -192,7 +280,7 @@ func axInferenceCredentialURI(agent *agentv1alpha1.PlatformAgent) string {
 		return v
 	}
 	return fmt.Sprintf("ate-secret://k8s.io/%s/%s/%s-inference-key-%s/%s",
-		axDefaultAtespace, agent.Namespace, agent.Name, inferenceKeyClassAgent, inferenceKeyDataKey)
+		axAtespaceFor(agent), agent.Namespace, agent.Name, inferenceKeyClassAgent, inferenceKeyDataKey)
 }
 
 func a2aSandboxBrokerName(agent *agentv1alpha1.PlatformAgent) string {
@@ -205,14 +293,22 @@ func axKubeProxyServiceURL(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 func a2aCalloutReplicas() int32 {
-	if axModeEnabled() {
+	return a2aCalloutReplicasFor(nil)
+}
+
+func a2aCalloutReplicasFor(agent *agentv1alpha1.PlatformAgent) int32 {
+	if effectiveAXEnabled(agent) {
 		return 1
 	}
 	return 2
 }
 
 func a2aVerifierReplicas() int32 {
-	if axModeEnabled() {
+	return a2aVerifierReplicasFor(nil)
+}
+
+func a2aVerifierReplicasFor(agent *agentv1alpha1.PlatformAgent) int32 {
+	if effectiveAXEnabled(agent) {
 		return 1
 	}
 	return 2
@@ -304,16 +400,16 @@ func buildAXGatewayBridgeContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 		{Name: "BRIDGE_API_MODEL", Value: axBridgeDefaultAPIModel},
 		{Name: axServerAddrEnvVar, Value: axServerAddr()},
 		{Name: atenetRouterAddrEnvVar, Value: atenetRouterAddr()},
-		{Name: "AX_ATESPACE", Value: axDefaultAtespace},
+		{Name: "AX_ATESPACE", Value: axAtespaceFor(agent)},
 		{Name: "AX_DEFAULT_TASK", Value: agent.Name},
-		{Name: axTaskModeEnvVar, Value: axTaskMode()},
-		{Name: axSessionTTLEnvVar, Value: axSessionTTL()},
+		{Name: axTaskModeEnvVar, Value: axTaskModeFor(agent)},
+		{Name: axSessionTTLEnvVar, Value: axSessionTTLFor(agent)},
 		{Name: axInferenceCredentialURIEnvVar, Value: axInferenceCredentialURI(agent)},
 		{Name: "PLATFORM_AGENT_NAME", Value: agent.Name},
-		{Name: axAgentGatewayNameEnvVar, Value: axAgentGatewayName()},
+		{Name: axAgentGatewayNameEnvVar, Value: axAgentGatewayNameFor(agent)},
 		{Name: axAgentImageEnvVar, Value: resolveAXAgentImage(agentImage)},
-		{Name: axTaskCPUEnvVar, Value: axTaskCPU()},
-		{Name: axTaskMemoryEnvVar, Value: axTaskMemory()},
+		{Name: axTaskCPUEnvVar, Value: axTaskCPUFor(agent)},
+		{Name: axTaskMemoryEnvVar, Value: axTaskMemoryFor(agent)},
 		{Name: "AX_OIDC_ISSUER_URL", Value: axOIDCIssuerURL},
 		{Name: "AX_OIDC_CA_FILE", Value: axOIDCCAFile},
 		{Name: "ATENET_CERT_FILE", Value: axPodIdentityCertFile},

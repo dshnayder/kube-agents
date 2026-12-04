@@ -268,6 +268,15 @@ Every field of the `PlatformAgent` resource's `spec` and `status`, generated fro
 | `schedules.overrides` | `[]object` | no |  | max items `64` | Overrides sets spec.suspend on built-in schedules, keyed on the schedule's rendered name: a canary (&lt;name&gt;-canary) and its live row are separate entries, so a suspend never carries from one phase to the other. A scheduled job in the Platform Agent's cron roster takes an entry under its job id, applied when the agent pod restarts; suspend: false does not start a job the image ships disabled. An entry naming no built-in and no such job is ignored, and is reported on the PlatformAgent's BuiltinSchedules condition, whether or not the operator runs AgentSchedules. A run-now-only built-in, such as onboarding, takes only suspend: true, which stops the operator from starting its run; suspend: false is refused and reported, since it would put the schedule on its nominal cron. |
 | `schedules.overrides[].name` | `string` | yes |  | min length `1`; max length `63` | Name is the built-in AgentSchedule's rendered name, or a job id in the Platform Agent's cron roster. |
 | `schedules.overrides[].suspend` | `boolean` | yes |  |  | Suspend is the value the operator writes to the schedule's spec.suspend. For a roster job, true holds the job off. |
+| `executionBackend` | `string` | no |  | one of `pods`, `agent-sandbox`, `ax` | ExecutionBackend selects the runtime backend for agent execution. Valid values are "pods", "agent-sandbox", and "ax". When empty, the operator uses its AX_ENABLED cluster default. |
+| `ax` | `object` | no |  |  | AX overrides operator defaults for the AX execution backend. |
+| `ax.atespace` | `string` | no |  |  | Atespace sets the Agent Substrate namespace for AX tasks. |
+| `ax.agentGatewayName` | `string` | no |  |  | AgentGatewayName sets the AX Gateway name bound to agent tasks. |
+| `ax.taskMode` | `string` | no |  | one of `shared`, `session`, `ephemeral` | TaskMode sets the AX task isolation mode: "shared", "session", or "ephemeral". |
+| `ax.sessionTTL` | `string` | no |  |  | SessionTTL sets the idle duration before the reaper deletes a managed AX task. |
+| `ax.inferenceCredentialURI` | `string` | no |  |  | InferenceCredentialURI sets the ate-secret URI for inference API key injection. Set to "off" or "none" to disable injection. |
+| `ax.taskCPU` | `string` | no |  |  | TaskCPU sets the CPU limit for created AX tasks. |
+| `ax.taskMemory` | `string` | no |  |  | TaskMemory sets the memory limit for created AX tasks. |
 
 ## Status
 

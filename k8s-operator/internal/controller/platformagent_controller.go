@@ -1309,6 +1309,15 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	// Refuse spec.executionBackend: "ax" when the operator runs without AX_ENABLED=true.
+	if err := validateAXBackend(instance); err != nil {
+		log.Info(err.Error())
+		if statusErr := r.updateStatusDegraded(ctx, instance, reasonAXBackendUnavailable, err.Error(), brokerNotReconciled); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{}, nil
+	}
+
 	// 3. Reconcile Service Account (with Workload Identity annotation): the
 	// broker's. And the gateway's own, which carries none.
 	if err := r.reconcileServiceAccount(ctx, instance); err != nil {
@@ -2192,7 +2201,7 @@ func (r *PlatformAgentReconciler) reconcileGatewayServiceAccount(ctx context.Con
 }
 
 func (r *PlatformAgentReconciler) reconcilePVC(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		pvcs := []*corev1.PersistentVolumeClaim{buildSystemPVC(agent)}
 		customPVCs, err := buildCustomPVCs(agent)
 		if err != nil {
@@ -3268,7 +3277,7 @@ func (r *PlatformAgentReconciler) reconcileEventWatcherAlertExcludeConfigMap(ctx
 }
 
 func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *agentv1alpha1.PlatformAgent, configHash, fluentBitHash, settingsHash, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, otlpEndpoint string, otlpDisabled bool) error {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		for _, obj := range []client.Object{
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: agent.Name + "-gateway", Namespace: agent.Namespace}},
 			&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: agent.Name + "-gateway", Namespace: agent.Namespace}},
@@ -3531,7 +3540,7 @@ func (r *PlatformAgentReconciler) deleteLegacyCredentialIsolationResources(ctx c
 // the one place that decides, and credential_proxy_manifests.go carries the
 // reasoning.
 func (r *PlatformAgentReconciler) reconcileShellSandbox(ctx context.Context, agent *agentv1alpha1.PlatformAgent, settingsHash string) error {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		for _, obj := range []client.Object{
 			&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: shellSandboxName(agent), Namespace: agent.Namespace}},
 			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: shellSandboxName(agent), Namespace: agent.Namespace}},
@@ -3685,7 +3694,7 @@ func (r *PlatformAgentReconciler) noteDataClaimGrowth(key client.ObjectKey, grow
 // then leave the condition as it stands, because a claim not yet read can be
 // the one the condition names.
 func (r *PlatformAgentReconciler) dataVolumeExpansionMessage(agent *agentv1alpha1.PlatformAgent) (msg string, known bool) {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		return "", true
 	}
 	var parts []string
@@ -4371,7 +4380,7 @@ func (r *PlatformAgentReconciler) agentEgressDNSClusterIPs(ctx context.Context, 
 // the rule's comment in buildAgentEgressNetworkPolicy for why that differs
 // from the gateway policy.
 func (r *PlatformAgentReconciler) reconcileAgentEgressPolicy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, dnsClusterIPs []string, otlpEndpoint string) error {
-	if axModeEnabled() || !agentEgressPolicyEnabled(agent) {
+	if effectiveAXEnabled(agent) || !agentEgressPolicyEnabled(agent) {
 		return nil
 	}
 	log := logf.FromContext(ctx)
@@ -4405,7 +4414,7 @@ func (r *PlatformAgentReconciler) reconcileAgentEgressPolicy(ctx context.Context
 }
 
 func (r *PlatformAgentReconciler) reconcileService(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: agent.Name, Namespace: agent.Namespace}}
 		return client.IgnoreNotFound(r.Delete(ctx, svc))
 	}
@@ -4420,7 +4429,7 @@ func (r *PlatformAgentReconciler) reconcileService(ctx context.Context, agent *a
 }
 
 func (r *PlatformAgentReconciler) reconcilePodDisruptionBudget(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		for _, name := range []string{agent.Name, agent.Name + "-gateway-pdb"} {
 			pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
 			if err := client.IgnoreNotFound(r.Delete(ctx, pdb)); err != nil {
@@ -4493,7 +4502,7 @@ func (r *PlatformAgentReconciler) reconcileNetworkPolicy(ctx context.Context, ag
 }
 
 func (r *PlatformAgentReconciler) reconcileNetworkPolicyWithFQDN(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profile netpolProfile, otlpEndpoint string, otlpDisabled bool, skipFQDNReconcile bool) error {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		netpol := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: agent.Name + "-gateway-netpol", Namespace: agent.Namespace}}
 		return client.IgnoreNotFound(r.Delete(ctx, netpol))
 	}
@@ -4894,7 +4903,7 @@ type splitWorkloadStatus struct {
 // then it counts as not ready.
 func (r *PlatformAgentReconciler) readSplitWorkloads(ctx context.Context, agent *agentv1alpha1.PlatformAgent, a2a a2aProvisionState) ([]splitWorkloadStatus, string, error) {
 	var workloads []splitWorkloadStatus
-	if !axModeEnabled() {
+	if !effectiveAXEnabled(agent) {
 		shell := &appsv1.StatefulSet{}
 		shellName := shellSandboxName(agent)
 		if err := r.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: shellName}, shell); err != nil {
@@ -5455,7 +5464,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// drop rather than over-claiming it -- and it clears on the next pass.
 	workloadRollIncomplete := rolloutNotKnownIncomplete
 
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		dep := &appsv1.Deployment{}
 		errWorkload = r.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aGatewayName(agent)}, dep)
 		if errWorkload != nil && !errors.IsNotFound(errWorkload) {
@@ -6530,7 +6539,7 @@ func statefulSetRollIncomplete(sts *appsv1.StatefulSet) oldPodsPossible {
 // spurious one under-reports a drop that did happen rather than asserting one
 // that did not.
 func (r *PlatformAgentReconciler) gatewayRollIncomplete(ctx context.Context, agent *agentv1alpha1.PlatformAgent) oldPodsPossible {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		return rolloutNotKnownIncomplete
 	}
 	key := types.NamespacedName{Namespace: agent.Namespace, Name: agent.Name + "-gateway"}
@@ -6781,7 +6790,7 @@ func (r *PlatformAgentReconciler) getDeploymentStatusDetails(ctx context.Context
 	// for, and a sandbox or broker image tag nothing published. Neither is visible
 	// from the gateway's own pod any more.
 	var selectors []map[string]string
-	if !axModeEnabled() {
+	if !effectiveAXEnabled(agent) {
 		selectors = append(selectors,
 			map[string]string{"app": agent.Name + "-gateway"},
 			shellSandboxSelector(agent),
@@ -7032,7 +7041,7 @@ func (r *PlatformAgentReconciler) getDeploymentStatusDetails(ctx context.Context
 // holds every Secret in the cluster in operator memory and blocks in WaitForCacheSync
 // wherever list/watch on secrets is trimmed from manager-role.
 func (r *PlatformAgentReconciler) checkShellSandboxKeys(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, string) {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		return "", ""
 	}
 	reader := r.APIReader

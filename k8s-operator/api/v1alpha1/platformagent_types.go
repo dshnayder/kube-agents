@@ -98,6 +98,59 @@ type PlatformAgentSpec struct {
 	// Platform Agent's cron roster.
 	// +optional
 	Schedules *PlatformAgentSchedulesSpec `json:"schedules,omitempty"`
+
+	// ExecutionBackend selects the runtime backend for agent execution.
+	// Valid values are "pods", "agent-sandbox", and "ax".
+	// When empty, the operator uses its AX_ENABLED cluster default.
+	// +kubebuilder:validation:Enum=pods;agent-sandbox;ax
+	// +optional
+	ExecutionBackend string `json:"executionBackend,omitempty"`
+
+	// AX overrides operator defaults for the AX execution backend.
+	// +optional
+	AX *AXBackendSpec `json:"ax,omitempty"`
+}
+
+const (
+	// ExecutionBackendPods runs agents in standard Kubernetes Pods.
+	ExecutionBackendPods = "pods"
+	// ExecutionBackendAgentSandbox runs agents in gVisor Agent Sandbox Pods.
+	ExecutionBackendAgentSandbox = "agent-sandbox"
+	// ExecutionBackendAX runs agents in Agent Executor and Agent Substrate tasks.
+	ExecutionBackendAX = "ax"
+)
+
+// AXBackendSpec overrides operator defaults for the AX execution backend.
+type AXBackendSpec struct {
+	// Atespace sets the Agent Substrate namespace for AX tasks.
+	// +optional
+	Atespace string `json:"atespace,omitempty"`
+
+	// AgentGatewayName sets the AX Gateway name bound to agent tasks.
+	// +optional
+	AgentGatewayName string `json:"agentGatewayName,omitempty"`
+
+	// TaskMode sets the AX task isolation mode: "shared", "session", or "ephemeral".
+	// +kubebuilder:validation:Enum=shared;session;ephemeral
+	// +optional
+	TaskMode string `json:"taskMode,omitempty"`
+
+	// SessionTTL sets the idle duration before the reaper deletes a managed AX task.
+	// +optional
+	SessionTTL string `json:"sessionTTL,omitempty"`
+
+	// InferenceCredentialURI sets the ate-secret URI for inference API key injection.
+	// Set to "off" or "none" to disable injection.
+	// +optional
+	InferenceCredentialURI string `json:"inferenceCredentialURI,omitempty"`
+
+	// TaskCPU sets the CPU limit for created AX tasks.
+	// +optional
+	TaskCPU string `json:"taskCPU,omitempty"`
+
+	// TaskMemory sets the memory limit for created AX tasks.
+	// +optional
+	TaskMemory string `json:"taskMemory,omitempty"`
 }
 
 // PlatformAgentSchedulesSpec suspends built-in schedules: the operator's

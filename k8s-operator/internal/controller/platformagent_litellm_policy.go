@@ -149,7 +149,7 @@ func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpo
 		Ports: []networkingv1.NetworkPolicyPort{tcpPort(litellmPort)},
 		From:  []networkingv1.NetworkPolicyPeer{profileNamespacePeer(agent)},
 	})
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		// Allow ATE egress pods to forward AX task inference traffic to LiteLLM.
 		ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
 			Ports: []networkingv1.NetworkPolicyPort{

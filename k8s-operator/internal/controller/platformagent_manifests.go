@@ -5128,7 +5128,7 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 			Value: universe,
 		})
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		envVars = append(envVars,
 			corev1.EnvVar{Name: credentialProxyOIDCIssuerURLEnv, Value: axOIDCIssuerURL},
 			corev1.EnvVar{Name: credentialProxyOIDCCAFileEnv, Value: axOIDCCAFile},

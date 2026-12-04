@@ -523,7 +523,7 @@ func buildCredentialProxyService(agent *agentv1alpha1.PlatformAgent) *corev1.Ser
 		Port:       credentialProxyPort,
 		TargetPort: intstr.FromString("cred-proxy"),
 	}}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		ports = append(ports, corev1.ServicePort{
 			Name:       credentialProxyTLSPortName,
 			Port:       credentialProxyTLSPort,
@@ -773,7 +773,7 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 		// credentialProxyHealthPort).
 		{Name: credentialProxyHealthPortName, ContainerPort: credentialProxyHealthPort},
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		containerPorts = append(containerPorts, corev1.ContainerPort{
 			Name:          credentialProxyTLSPortName,
 			ContainerPort: credentialProxyTLSPort,
@@ -875,7 +875,7 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	}
 	_, tiersMount, _ := a2aTiersVolumeAndMount(agent)
 	mounts = append(mounts, tiersMount)
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		mounts = append(mounts,
 			corev1.VolumeMount{
 				Name:      axServiceDNSCAName,
@@ -1017,7 +1017,7 @@ func buildCredentialProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *netw
 			PodSelector: &metav1.LabelSelector{MatchLabels: credentialProxySelector(agent)},
 		})
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		callers = append(callers, networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{labelMetadataName: ateSystemNamespace},
@@ -1043,7 +1043,7 @@ func buildCredentialProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *netw
 			Ports: []networkingv1.NetworkPolicyPort{tcpPort(credentialProxyMetricsPort)},
 		},
 	}
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		ingressRules[0].Ports = append(ingressRules[0].Ports, networkingv1.NetworkPolicyPort{
 			Protocol: &tcp,
 			Port:     ptr.To(intstr.FromInt32(credentialProxyTLSPort)),
@@ -1140,7 +1140,7 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 	// tiers ConfigMap, mounted read-only.
 	tiersVolume, _, _ := a2aTiersVolumeAndMount(agent)
 	volumes = append(volumes, tiersVolume)
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		volumes = append(volumes,
 			buildServiceDNSClusterTrustBundleVolume(),
 			buildServiceDNSCertificateVolume(),

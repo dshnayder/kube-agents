@@ -585,7 +585,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 		kvCompactIdentity(agent, ns),
 		sessionIdentity(agent, ns),
 		agentIdentity(agent, ns),
-		bridgeIdentity(),
+		bridgeIdentityFor(agent),
 		verifierIdentity(agent, ns),
 	}
 	// The broker's session-credential revocation process
@@ -1245,6 +1245,10 @@ func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // publishes a heartbeat — a2a/web/README.md and a2a/docs/hermes-bridge.md both
 // say so — and the bridge is explicitly not the thing that would.
 func bridgeIdentity() a2aIdentity {
+	return bridgeIdentityFor(nil)
+}
+
+func bridgeIdentityFor(agent *agentv1alpha1.PlatformAgent) a2aIdentity {
 	publish := []string{
 		"a2a.tasks." + a2aBridgeAddressee + ".*.events",
 		"$KV.runtime-state.>",
@@ -1289,7 +1293,7 @@ func bridgeIdentity() a2aIdentity {
 	// it forged would show on the Home tab to the members the gateway admits,
 	// and an outcome it forged on a tapped row; it cannot ask for a tap.
 	publish = append(publish, a2aBoardReplySubjects)
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		publish = append(publish,
 			"$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-history.>",
 			"$JS.API.DIRECT.GET."+a2aKVStreamPrefix+a2aRuntimeStateBucket+".$KV."+a2aRuntimeStateBucket+".ax-grant.>",

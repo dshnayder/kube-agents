@@ -62,7 +62,7 @@ const (
 // no bus token (the exec tier drops the broker's), so only the broker pod
 // presents one.
 func sessionRevocationsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
-	if axModeEnabled() {
+	if effectiveAXEnabled(agent) {
 		// In AX mode, both credential-proxy (session-revocations) and kube-proxy
 		// share agentServiceAccountName and watch ax-grant.> in KV_runtime-state
 		// read-only through their respective inbox prefixes.
@@ -145,7 +145,7 @@ func sessionRevocationsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string
 // the session pods' cluster view with a session-signing public key rendered
 // (credentialProxySessionSigningEnv).
 func credentialProxySessionRevocationsEnabled(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) bool {
-	return axModeEnabled() || (a2aSessionClusterViewEnabled(agent) && profiles.SessionSigningPublic != "")
+	return effectiveAXEnabled(agent) || (a2aSessionClusterViewEnabled(agent) && profiles.SessionSigningPublic != "")
 }
 
 // credentialProxySessionRevocationsEnv is what the revocation process reads
