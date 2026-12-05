@@ -2,7 +2,7 @@ module github.com/gke-labs/kube-agents/a2a
 
 go 1.27.1
 
-toolchain go1.27.3
+toolchain go1.27.4
 
 require (
 	github.com/agent-substrate/env v0.0.11-0.20260912052224-4468a200b170
