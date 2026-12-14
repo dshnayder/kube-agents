@@ -196,6 +196,7 @@ PAIRED_MARKUP = re.compile(
 
 PR_HEADLINE = "I opened PR #{number} in {repo}. It's yours to review."
 PR_MERGED_HEADLINE = "I opened PR #{number} in {repo} and it auto-merged."
+PR_DRAFT_HEADLINE = "I opened draft PR #{number} in {repo}. It's yours to review and mark ready."
 PR_REF = "PR #{number}"
 #: The url in the worker's line, with a "PR" or "PR #412:" already in front of
 #: it, so "Opened PR <url>" reads "Opened PR #412" rather than "Opened PR PR
@@ -219,6 +220,7 @@ FILES_CHANGED = "Files changed ↗"
 FILES_PATH = "/files"
 MR_HEADLINE = "I opened merge request !{number} in {repo}. It's yours to review."
 MR_MERGED_HEADLINE = "I opened merge request !{number} in {repo} and it auto-merged."
+MR_DRAFT_HEADLINE = "I opened draft merge request !{number} in {repo}. It's yours to review and mark ready."
 #: The forge proposal state that replaces "It's yours to review." with auto-merged wording.
 MERGED_STATE = "merged"
 OPEN_MR = "Open MR ↗"
@@ -308,12 +310,19 @@ SHOWN_SUMMARY = "{line} — {summary}"
 #: A line that is not prose: a quote or a table row, beside the presenter's headings, items and fences.
 NOT_PROSE = re.compile(r"^\s*[>|]")
 #: The next step an answer declares (:func:`next_step`): a line of its own, ``[next: <label>]``.
-#: Matched against a line already stripped, with one quantifier, so a long blank run cannot
-#: backtrack; the label's own blanks are collapsed afterwards.
-NEXT_STEP_LINE = re.compile(r"\[next:([^\]\n]*)\]", re.IGNORECASE)
+#: Matched against a line already stripped. The label may hold bracketed runs one deep, such as
+#: the scrub's ``[redacted]``, so the line still reads as a step (one the label rule then
+#: refuses); two steps on one line do not. Each label character opens one alternative only, so
+#: a long blank run cannot backtrack; the label's own blanks are collapsed afterwards.
+NEXT_STEP_LINE = re.compile(r"\[next:((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]", re.IGNORECASE)
 #: What a declared step's label cannot hold: a Slack link or mention, which a button shows as
 #: typed, and the brackets of a second step.
 NEXT_STEP_REFUSED = re.compile(r"[<>|\[\]]")
+#: A link or a mention in a step's label as written: a markdown link's ``](``, or Slack's
+#: ``<``, ``>`` or ``|``. A step that holds one is neither a button nor said in words.
+STEP_LINKED = re.compile(r"\]\(|[<>|]")
+#: A label's innermost bracketed run, such as the scrub's ``[redacted]``.
+BRACKETED_RUN = re.compile(r"\[[^\[\]]*\]")
 
 
 def opened_pr(
@@ -516,22 +525,27 @@ def _ref_markup(match: re.Match) -> str:
     return before[: -len(close)] if close and before.endswith(close) else before + close
 
 
-def pr_headline(url: str, repo: str, number: str, state: str = "") -> str:
-    """Headline for a PR or merge request; notes auto-merge when ``state`` is :data:`MERGED_STATE`."""
+def pr_headline(url: str, repo: str, number: str, state: str = "", draft: bool = False) -> str:
+    """Headline for a PR or merge request; notes auto-merge when ``state`` is
+    :data:`MERGED_STATE`, else a draft when ``draft`` is true."""
     merge_request = MR_URL.match(url) is not None
     if isinstance(state, str) and state.strip().lower() == MERGED_STATE:
         template = MR_MERGED_HEADLINE if merge_request else PR_MERGED_HEADLINE
+    elif draft is True:
+        template = MR_DRAFT_HEADLINE if merge_request else PR_DRAFT_HEADLINE
     else:
         template = MR_HEADLINE if merge_request else PR_HEADLINE
     return template.format(number=number, repo=repo)
 
 
-def pr_opened(url: str, repo: str, number: str, line: str, state: str = "") -> tuple[list[dict], str]:
+def pr_opened(
+    url: str, repo: str, number: str, line: str, state: str = "", draft: bool = False
+) -> tuple[list[dict], str]:
     """Blocks and fallback text for an opened PR or merge request; ``line`` is the
     worker's, the url shortened."""
     merge_request = MR_URL.match(url) is not None
     _, ref_format, lead, open_label, files_path = MR_LAYOUT if merge_request else PR_LAYOUT
-    headline = pr_headline(url, repo, number, state=state)
+    headline = pr_headline(url, repo, number, state=state, draft=draft)
     ref = PR_REF_URL.format(url=re.escape(url), tail=PR_URL_TAIL)
     span = re.compile(PR_REF_SPAN.format(lead=lead.format(number=number), ref=ref), re.IGNORECASE)
     shortened = span.sub(lambda m: ref_format.format(number=number) + _ref_markup(m), line)
@@ -989,9 +1003,10 @@ def visible_text(text: str) -> str:
     """``text`` as a person sees it: every step-shaped line at its end taken off.
 
     The ``[next: ...]`` line is plumbing between the agent and the presenters,
-    which draw it as a button where one can render; no surface shows it as
-    text, a refused or second one included. Returns the text as written when it
-    ends on no such line.
+    which draw it as a button where one can render; no surface shows the line
+    as text, a refused or second one included (a chat layout says a refused
+    step in words instead, ``refused_step``). Returns the text as written when
+    it ends on no such line.
     """
     # One pass from the end: blank lines and step lines come off until anything else.
     lines = (text or "").rstrip().split("\n")
@@ -1014,16 +1029,40 @@ def next_step(text: str) -> tuple[str, str]:
     including a second ``[next: ...]`` line anywhere, declares none and leaves
     the text as written.
     """
+    label, linked = _declared_step(text)
+    if not label or linked or len(label) > _presenter.BUTTON_TEXT_MAX or NEXT_STEP_REFUSED.search(label):
+        return text, ""
+    return "\n".join((text or "").rstrip().split("\n")[:-1]).rstrip(), label
+
+
+def refused_step(text: str) -> str:
+    """The label of the one step ``text`` declares when :func:`next_step` refuses it for its
+    length or for a bracket (a scrubbed ``[redacted]`` in it, say), so a layout can still say it
+    in words; ``""`` when it declares none, when :func:`next_step` takes it, when it holds a
+    link or a mention, which no layout says, or when nothing but its bracketed runs holds a letter
+    or digit (``[next: [redacted]]``)."""
+    label, linked = _declared_step(text)
+    if not label or linked:
+        return ""
+    if len(label) <= _presenter.BUTTON_TEXT_MAX and not NEXT_STEP_REFUSED.search(label):
+        return ""
+    if not any(c.isalnum() for c in BRACKETED_RUN.sub("", label)):
+        return ""
+    return label
+
+
+def _declared_step(text: str) -> tuple[str, bool]:
+    """``(label, linked)`` for the one step line ``text`` ends on: the label made plain
+    (``slack_presenter._plain``) with its blanks collapsed, and whether the label as written holds
+    a link or a mention (:data:`STEP_LINKED`), read before ``_plain`` can drop a markdown link's
+    url. ``("", False)`` when the last line is no step line, another line is one, or the label
+    holds no letter or digit."""
     lines = (text or "").rstrip().split("\n")
     # Each line is trimmed as the whole answer is, so no step line hides behind a "\r" or other space.
     match = NEXT_STEP_LINE.fullmatch(lines[-1].strip())
     if match is None or any(_step_shaped(line) for line in lines[:-1]):
-        return text, ""
+        return "", False
     label = " ".join(_presenter._plain(match.group(1)).split())
-    if (
-        len(label) > _presenter.BUTTON_TEXT_MAX
-        or NEXT_STEP_REFUSED.search(label)
-        or not any(c.isalnum() for c in label)
-    ):
-        return text, ""
-    return "\n".join(lines[:-1]).rstrip(), label
+    if not any(c.isalnum() for c in label):
+        return "", False
+    return label, STEP_LINKED.search(match.group(1)) is not None

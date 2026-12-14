@@ -24,6 +24,7 @@ type fakeHomeReporter struct {
 	fail  func(call int) bool
 	err   error
 	posts []string
+	chats []json.RawMessage
 }
 
 func (f *fakeHomeReporter) homeChannel() string {
@@ -32,10 +33,13 @@ func (f *fakeHomeReporter) homeChannel() string {
 	return f.home
 }
 
-func (f *fakeHomeReporter) postHomeReport(_ context.Context, home, thread, text string) (homePost, error) {
+func (f *fakeHomeReporter) Backend() string { return lib.NotifyPlatformSlack }
+
+func (f *fakeHomeReporter) postHomeReport(_ context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.posts = append(f.posts, text)
+	f.chats = append(f.chats, chat)
 	if f.fail != nil && f.fail(len(f.posts)) {
 		if f.err != nil {
 			return homePost{}, f.err
@@ -407,7 +411,7 @@ func TestPostHomeReportGoesThroughTheNotifyWorker(t *testing.T) {
 	n := newTestNotifier(t, p)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := n.postHomeReport(ctx, testHome, "", "Two findings."); err == nil {
+	if _, err := n.postHomeReport(ctx, testHome, "", "Two findings.", nil); err == nil {
 		t.Fatal("a route not started took the post")
 	}
 	if n.homeChannel() != testHome {
@@ -416,7 +420,7 @@ func TestPostHomeReportGoesThroughTheNotifyWorker(t *testing.T) {
 	n.jobs, n.done = make(chan notifyJob, notifyQueueDepth), make(chan struct{})
 	go n.work()
 	t.Cleanup(func() { close(n.jobs) })
-	post, err := n.postHomeReport(ctx, testHome, "", "Two findings.")
+	post, err := n.postHomeReport(ctx, testHome, "", "Two findings.", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +431,7 @@ func TestPostHomeReportGoesThroughTheNotifyWorker(t *testing.T) {
 		t.Fatalf("posts = %+v", got)
 	}
 	p.failAt = 2
-	if _, err := n.postHomeReport(ctx, testHome, "", "Again."); err == nil {
+	if _, err := n.postHomeReport(ctx, testHome, "", "Again.", nil); err == nil {
 		t.Fatal("a failed post answered as posted")
 	}
 	none, err := NewGchatNotifier(p, "", nil)
@@ -703,11 +707,16 @@ func TestAThreadReplyUnderAScheduledReportCarriesTheReport(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	const report = "Scheduled report: two findings on np-quartz-7."
-	post, err := n.postHomeReport(ctx, home, "", report)
+	post, err := n.postHomeReport(ctx, home, "", report, nil)
 	if err != nil || post.ThreadID != landed {
 		t.Fatalf("post = %+v, err %v", post, err)
 	}
 	thread := slackConversationID("", home, landed)
+	// Kept with the id of its post, as a card's report is: a click names its
+	// report by that id (relayedReport).
+	if kept, _, ok := r.g.reports.byMessage(thread, post.MessageID); post.MessageID == "" || !ok || kept != report {
+		t.Fatalf("the report kept as message %q = %q %v, want the scheduled report under the id of its post", post.MessageID, kept, ok)
+	}
 	busyTurn(r, thread, "slack", "which findings?")
 	origin := r.awaitTask(t, "platform")
 	got, found, err := lib.PushedReportOf(messageParts(t, origin))
@@ -732,7 +741,7 @@ func TestAFailedScheduledReportPostKeepsNothing(t *testing.T) {
 	t.Cleanup(func() { close(n.jobs) })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := n.postHomeReport(ctx, home, "", "Scheduled report."); err == nil {
+	if _, err := n.postHomeReport(ctx, home, "", "Scheduled report.", nil); err == nil {
 		t.Fatal("a failed post answered as posted")
 	}
 	if _, _, ok := r.g.reports.latest(slackConversationID("", home, landed)); ok {

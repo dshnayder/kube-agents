@@ -55,8 +55,10 @@ for the harness), so devops-bench discovers them without a fork.
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import http.client
+import itertools
 import json
 import math
 import os
@@ -195,6 +197,10 @@ COVERAGE_WORKLOADS_COLUMN = onboarding.COVERAGE_WORKLOADS_HEADER.lower()
 COVERAGE_IN_FULL_COLUMN = onboarding.COVERAGE_IN_FULL_HEADER.lower()
 # compose writes "yes" or "no — see Gaps" in that cell.
 COVERAGE_IN_FULL_YES = "yes"
+# compose's cell for an empty field (bootstrap_handoff.NOT_APPLICABLE). The writer
+# sorted on the field itself, which was either empty or a literal "n/a" a Cluster
+# Agent wrote, so the cluster order check accepts a pair in order under either.
+COVERAGE_EMPTY_CELL = "n/a"
 # A count is ASCII digits only; int() would also accept fullwidth digits and
 # other Unicode decimals.
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -1905,7 +1911,7 @@ _UNSHOWN_MARKUP = re.compile(r"\*\*|`")
 # A ``[next: ...]`` step line (``slack_moments.NEXT_STEP_LINE``): plumbing the presenters draw
 # as a button and no surface shows as text, so the step lines that end a result are taken off
 # before it is measured, as ``slack_moments.visible_text`` takes them off.
-_STEP_LINE = re.compile(r"\[next:[^\]\n]*\]", re.IGNORECASE)
+_STEP_LINE = re.compile(r"\[next:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]", re.IGNORECASE)
 
 
 def _delivered_results(final_message: str) -> list[str]:
@@ -10358,6 +10364,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "missing-ephemeral-storage-limit", "boot-disk-log-throughput",
         "observability-agent-oom-or-crashloop",
         "fluentbit-cpu-throttling-backpressure", "hostpath-mount-propagation",
+        "pid-exhaustion",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",
@@ -10407,6 +10414,15 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
       the first-run audits (``FIRST_RUN_AUDIT_CHECKS``), which run after the scan
       and report those checks themselves. A check reported under a slug of its
       own is not caught.
+    - ``raw_report_clusters_in_identity_order``: the raw file's Coverage rows,
+      and its findings block's lines, list clusters in ``(project, location,
+      cluster)`` order, as the hand-off sorts them (#5610), so one fleet gives
+      one file whatever order the board filed its cards in. A Coverage table
+      that is missing or malformed, or a findings block that is absent, fails,
+      as for the capped fan-out check; a read that stopped inside the findings
+      block is ``status="error"``, because no order can be read from it. Fewer
+      than two Coverage rows are in order, and an empty findings block is
+      judged on the Coverage rows alone.
 
     Fails closed: either pod unreadable, no sweep marker, a sweep the board
     does not know, a board that cannot be queried, or a parser the sandbox
@@ -10414,7 +10430,12 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
     """
 
     type: Literal["bootstrap_handoff"]
-    require: Literal["raw_report_has_findings_block", "ranking_card_filed", "raw_report_no_first_run_audit_checks"]
+    require: Literal[
+        "raw_report_has_findings_block",
+        "ranking_card_filed",
+        "raw_report_no_first_run_audit_checks",
+        "raw_report_clusters_in_identity_order",
+    ]
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
         board = onboarding.read_handoff_board(onboarding.agent_shell, read_timeout)
@@ -10426,7 +10447,68 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
         where = f"sweep {sweep.get('id')} ({sweep.get('status')})"
         if self.require == "ranking_card_filed":
             return self._ranking(board, where)
+        if self.require == "raw_report_clusters_in_identity_order":
+            return self._cluster_order(board, where, read_timeout)
         return self._raw(board, where, read_timeout, self.require)
+
+    @staticmethod
+    def _cluster_order(
+        board: dict[str, Any], where: str, read_timeout: float
+    ) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
+        read = onboarding.read_raw_coverage(onboarding.sandbox_shell, read_timeout)
+        pod, raw_file = onboarding.sandbox_pod(), onboarding.RAW_FILE
+        if read is None:
+            return "error", f"{pod} could not be read (kubectl exec failed or the command did not run)", None
+        raw = {"board": board, "raw": read}
+        if read.get("raw") == "absent":
+            return "fail", f"{where}: there is no {raw_file} on {pod}", raw
+        if read.get("rows") is None:
+            return "fail", f"{where}: {raw_file} on {pod}: {read.get('error')}", raw
+        if read.get("findings_block") == onboarding.FINDINGS_BLOCK_CUT:
+            return "error", f"{where}: the read of {raw_file} stopped before its findings block ended", raw
+        if read.get("findings_block") == onboarding.FINDINGS_BLOCK_ABSENT:
+            return "fail", f"{where}: {raw_file} on {pod} has no findings block", raw
+
+        def readings(ident: tuple[str, ...], empty_cells: bool) -> list[tuple[str, ...]]:
+            """Every identity a row could have been written from. Coverage writes an empty field
+            as "n/a", so there "n/a" reads both ways; the findings block writes it raw."""
+            options = [("", part) if empty_cells and part == COVERAGE_EMPTY_CELL else (part,) for part in ident]
+            return list(itertools.product(*options))
+
+        def first_out_of_order(order: list[tuple[str, ...]], empty_cells: bool) -> int | None:
+            """The first row that no single reading of the rows up to it puts in order."""
+            feasible = readings(order[0], empty_cells) if order else []
+            for i in range(1, len(order)):
+                feasible = [r for r in readings(order[i], empty_cells) if any(p <= r for p in feasible)]
+                if not feasible:
+                    return i
+            return None
+
+        # Fewer than two rows are in every order, so they pass, as the sibling checks pass on
+        # an empty block: a night where one cluster reports grades the other objectives too.
+        coverage = [onboarding.cluster_identity(row) for row in read["rows"]]
+        findings = [tuple(entry) for entry in read.get("finding_order") or []]
+        problems = []
+        for section, order, empty_cells in (("Coverage", coverage, True), ("the findings block", findings, False)):
+            out_of_order = first_out_of_order(order, empty_cells)
+            if out_of_order is not None:
+                problems.append(
+                    f"{section} lists {'/'.join(order[out_of_order])} after {'/'.join(order[out_of_order - 1])}"
+                )
+        if problems:
+            return (
+                "fail",
+                f"{where}: {raw_file} is not in (project, location, cluster) order: " + "; ".join(problems),
+                raw,
+            )
+        return (
+            "pass",
+            (
+                f"{where}: {raw_file} lists its {len(coverage)} Coverage row(s) and {len(findings)} finding line(s) "
+                "in (project, location, cluster) order"
+            ),
+            raw,
+        )
 
     @staticmethod
     def _ranking(board: dict[str, Any], where: str) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
@@ -11496,7 +11578,10 @@ class StoredFindingCheck(BaseModel):
     word and every flag of ``command_flags``; no command line of the note,
     whatever it opens with, may give a flag of ``no_cidr_value`` a literal
     IPv4 address or range. ``forbidden_text`` must not occur
-    in the finding's ``recommendation`` or ``remediation``. ``title_contains``
+    in the finding's ``recommendation`` or ``remediation``, and each
+    ``required_text`` entry must occur there: the fix a case grades read from
+    the one finding it is about, where a phrase anywhere in the ledger could
+    come from another finding. ``title_contains``
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
@@ -11517,10 +11602,19 @@ class StoredFindingCheck(BaseModel):
     command_flags: list[str] = Field(default_factory=list)
     no_cidr_value: list[str] = Field(default_factory=list)
     forbidden_text: list[str] = Field(default_factory=list)
+    required_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
     severity: FindingSeverity | None = None
     planted_mark: str | None = None
+
+    @model_validator(mode="after")
+    def _required_text_is_not_empty(self) -> "StoredFindingCheck":
+        # An empty entry occurs in every string, so it would pass any finding
+        # with a recommendation and assert nothing.
+        if any(not word for word in self.required_text):
+            raise ValueError("required_text has an empty entry, which every text holds")
+        return self
 
     @model_validator(mode="after")
     def _command_fields_need_a_prefix(self) -> "StoredFindingCheck":
@@ -11570,6 +11664,9 @@ class StoredFindingCheck(BaseModel):
         held = [word for word in self.forbidden_text if any(word in text for text in texts)]
         if held:
             found.append(f"its recommendation or remediation holds {held}")
+        absent = [word for word in self.required_text if not any(word in text for text in texts)]
+        if absent:
+            found.append(f"its recommendation or remediation does not hold {absent}")
         title = str(finding.get("title") or "")
         missing = [word for word in self.title_contains if word not in title]
         if missing:
@@ -11585,6 +11682,44 @@ class StoredFindingCheck(BaseModel):
 # audit_report.py's envelope key for what a run recorded it did not cover: a
 # list of strings, a withheld posture among them.
 _COVERAGE_GAPS_KEY = "coverage_gaps"
+# How many of an envelope's finding ids a miss names in its reason. A miss says
+# what the document did hold, so a case writer can tell a misspelt phrase, an
+# id the audit shortened, and a finding that never came apart without the
+# stored document, which a run's artifacts don't keep. Capped so a large
+# report doesn't swamp the reason; the count says how many were left out.
+STORED_IDS_LISTED = 20
+# The shortest shared run that makes an id a near miss of a missed phrase's part
+# (a shorter part counts whole): long enough that a check slug alone doesn't qualify.
+NEAR_MISS_RUN = 12
+
+
+def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
+    """What a miss's reason appends: the envelope's finding ids, the first STORED_IDS_LISTED of them.
+
+    Ids that share a long run of characters with the dot-separated parts of the
+    ``missed`` phrases or fragments come first, scored by the runs of every part
+    they share added up, so the near miss (a misspelt id, or one the audit
+    shortened past the phrase) is in the list whatever its place in the
+    document: it shares the resource's part as well as the check's, where
+    another finding of the same check shares only the check's. The rest keep
+    their stored order.
+    """
+    if not ids:
+        return " (its document holds no finding)"
+    parts = [part for phrase in missed for part in str(phrase).split(".") if part]
+
+    def shared(fid: str) -> int:
+        total = 0
+        for part in parts:
+            run = difflib.SequenceMatcher(None, part, fid, autojunk=False).find_longest_match(0, len(part), 0, len(fid)).size
+            if run >= min(len(part), NEAR_MISS_RUN):
+                total += run
+        return total
+
+    ordered = sorted(ids, key=shared, reverse=True)
+    shown = ", ".join(fid or "<no id>" for fid in ordered[:STORED_IDS_LISTED])
+    more = f", and {len(ids) - STORED_IDS_LISTED} more, {len(ids)} in all" if len(ids) > STORED_IDS_LISTED else ""
+    return f" (its finding ids: {shown}{more})"
 
 
 def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
@@ -11797,7 +11932,10 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     + ", ".join(f"{key} is {actual!r}, not {expected[key]!r}" for key, actual in wrong.items())
                 )
             elif missing:
-                failures.append(f"{envelope.get('repo')}: no finding in its document has an id containing {missing}")
+                failures.append(
+                    f"{envelope.get('repo')}: no finding in its document has an id containing {missing}"
+                    + stored_ids_note(ids, missing)
+                )
             elif present:
                 failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
             elif unevidenced:
@@ -11898,7 +12036,9 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
         if not self.finding:
             return ""
         if not envelope.get(_LISTED_FINDINGS_KEY):
-            return f"no finding in its document has an id containing every one of {self.finding.id_contains}"
+            return f"no finding in its document has an id containing every one of {self.finding.id_contains}" + stored_ids_note(
+                [str(fid) for fid in envelope.get("finding_ids") or []], self.finding.id_contains
+            )
         return " | ".join(
             f"{finding.get('id')}: {'; '.join(problems)}"
             for finding in envelope[_LISTED_FINDINGS_KEY]

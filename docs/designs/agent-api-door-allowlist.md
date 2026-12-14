@@ -500,7 +500,7 @@ tells an operator whether anything of theirs would be refused.
 
 ## 7. Tests
 
-**Per class, at the door** (unit tests against a fake upstream, in `test_credential_proxy.py`):
+**Per class, at the door** (unit tests against a fake upstream, in `test_credential_proxy_api.py`):
 
 - For each class, iterate every route and method in §3.4, including the `/p/{profile}` mirrors.
 - Assert that exactly the harness routes the class's operations map to reach the upstream, door-handled routes such as `GET /api/scope` are answered locally only for classes granted `scope` (never forwarded upstream), and every other request gets the door's refusal, never the upstream's answer.
@@ -551,7 +551,8 @@ tells an operator whether anything of theirs would be refused.
 - **The NetworkPolicy stays broad.** Ingress to `8642`/`8643` is from every pod in the agent's
   namespace (PM:6586-6618). The key, not the network, is what guards the door. Narrowing ingress to
   the web console's pods is cheap defence in depth (port-forwards don't go through NetworkPolicy
-  anyway), and is a separate change.
+  anyway), and is a separate change. (#4235 has since narrowed it: `8643` from the web console's
+  pods and `spec.networkPolicy.agentAPIClients`, and no `8642` rule.)
 
 ## 9. Open questions
 

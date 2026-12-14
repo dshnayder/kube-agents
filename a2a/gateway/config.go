@@ -199,6 +199,12 @@ const envGoogleCloudUniverseDomain = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 // file names one: the shell sandbox's name for it, on the session pod.
 const envKubectlCostTier = "KUBEAGENTS_KUBECTL_COST_TIER"
 
+// envSandboxMemoryLimitBytes is the session pod's memory limit in bytes, set
+// from the container's own limit through the Downward API beside
+// envKubectlCostTier, for the kubectl admission and its memory guard
+// (deploy/sandbox/shell-memory-guard.py LIMIT_ENV).
+const envSandboxMemoryLimitBytes = "SANDBOX_MEMORY_LIMIT_BYTES"
+
 // defaultKubectlCostTier is the tier the admission charges when none is
 // named; spawn names it rather than leave the variable unset.
 const defaultKubectlCostTier = "default"
@@ -215,7 +221,10 @@ const (
 	// envTriggerEventKinds lists the event triggers the trigger ingress
 	// admits (Config.TriggerEventKinds).
 	envTriggerEventKinds = "A2A_TRIGGER_EVENT_KINDS"
-	imagePullRefSep      = ","
+	// envTriggerThreadSources lists the trigger sources a delivery.mode
+	// thread is taken from (Config.TriggerThreadSources).
+	envTriggerThreadSources = "A2A_TRIGGER_THREAD_SOURCES"
+	imagePullRefSep         = ","
 )
 
 // defaultInjectPrincipalMapPath is where the operator mounts the inject
@@ -344,6 +353,12 @@ type Config struct {
 	// GchatTokenPath is the projected ServiceAccount token (a2a-chat audience)
 	// the adapter authenticates to the relay with.
 	GchatTokenPath string
+	// TriggerThreadSources are the trigger sources whose submissions may
+	// name a thread delivery (lib.ScheduleDeliveryThread): the result posts
+	// into an existing thread the gateway opened (notify_threads.go).
+	// A2A_TRIGGER_THREAD_SOURCES, comma-separated; empty, the default,
+	// refuses the mode from every source.
+	TriggerThreadSources []string
 	// GchatAllowedUsers is the ingress allowlist for the gchat backend —
 	// the same gate the legacy path enforces as GOOGLE_CHAT_ALLOWED_USERS.
 	// gchat has no mapping table (the Google-asserted email IS the
@@ -802,9 +817,14 @@ type Config struct {
 	SessionClusterView     bool
 	CredentialProxyURL     string
 	CredentialProxyExecURL string
-	KubeProxyURL           string
-	KubeProxyCAConfigMap   string
-	KubeProxyHostContext   string
+	// ReportStoreURL and ReportStoreTokenFile are the credential broker and
+	// the projected a2a-reports token the relay reads a scheduled audit's
+	// report with (report_store.go); either empty reads none.
+	ReportStoreURL       string
+	ReportStoreTokenFile string
+	KubeProxyURL         string
+	KubeProxyCAConfigMap string
+	KubeProxyHostContext string
 	// KubeProxyMode is the policy mode the operator gives kube-proxy
 	// (A2A_KUBE_PROXY_MODE). Session pods get it as KUBE_PROXY_MODE, and
 	// their kubectl wrapper records a failed write attempt only under a
@@ -1007,6 +1027,19 @@ type Config struct {
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
 
+	// ProjectPlannerProfile is the profile the project memory recall serves
+	// (A2A_PROJECT_PLANNER_PROFILE, stripped): a task the gateway submits to
+	// exactly this profile gets the project records its question recalls.
+	// Empty serves none.
+	ProjectPlannerProfile string
+
+	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
+	// operator sets with the Role's AgentSchedules read): the trigger
+	// ingress holds each schedule submission to the AgentSchedule it names,
+	// from a watch of the install's namespace (schedule_check.go). Off, as
+	// from an operator that predates it, a submission is checked as before.
+	ScheduleCheck bool
+
 	// BusyNoticeAt is how many tasks have to be ahead of a new fixed-route
 	// turn before the gateway marks the turn's status line queued
 	// (A2A_BUSY_NOTICE_AT). The count is the fixed addressee's outstanding
@@ -1174,6 +1207,8 @@ func FromEnv() (*Config, error) {
 		SessionClusterView:     os.Getenv("A2A_SESSION_CLUSTER_VIEW") == "true",
 		CredentialProxyURL:     os.Getenv("A2A_CREDENTIAL_PROXY_URL"),
 		CredentialProxyExecURL: os.Getenv("A2A_CREDENTIAL_PROXY_EXEC_URL"),
+		ReportStoreURL:         os.Getenv("A2A_REPORT_STORE_URL"),
+		ReportStoreTokenFile:   os.Getenv("A2A_REPORT_STORE_TOKEN_FILE"),
 		KubeProxyURL:           os.Getenv("A2A_KUBE_PROXY_URL"),
 		KubeProxyCAConfigMap:   os.Getenv("A2A_KUBE_PROXY_CA_CONFIGMAP"),
 		KubeProxyHostContext:   os.Getenv("A2A_KUBE_PROXY_HOST_CONTEXT"),
@@ -1186,7 +1221,9 @@ func FromEnv() (*Config, error) {
 		ScopeFile:              envOr("A2A_SCOPE_FILE", defaultScopeFile),
 		ManagementProject:      os.Getenv("A2A_MANAGEMENT_PROJECT"),
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
+		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
+	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
 	for _, u := range strings.Split(os.Getenv("A2A_GCHAT_ALLOWED_USERS"), ",") {
@@ -1195,6 +1232,11 @@ func FromEnv() (*Config, error) {
 		}
 	}
 	cfg.GchatAllowAllUsers = os.Getenv("A2A_GCHAT_ALLOW_ALL_USERS") == "true"
+	for _, src := range strings.Split(os.Getenv(envTriggerThreadSources), ",") {
+		if src = strings.TrimSpace(src); src != "" {
+			cfg.TriggerThreadSources = append(cfg.TriggerThreadSources, src)
+		}
+	}
 	for _, kind := range strings.Split(os.Getenv(envTriggerEventKinds), ",") {
 		if kind = strings.TrimSpace(kind); kind != "" {
 			cfg.TriggerEventKinds = append(cfg.TriggerEventKinds, kind)

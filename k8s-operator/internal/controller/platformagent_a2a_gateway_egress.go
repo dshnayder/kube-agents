@@ -29,6 +29,10 @@ import (
 //     ports, as the agent gateway's policy takes them: the documented place
 //     for a private endpoint (a Private Service Connect address, say) that an
 //     install's pods reach in place of a public one;
+//   - on an install whose memory provider is Hindsight-backed, hindsight-api's
+//     pods on its port: the gateway recalls and retains per-user memory for the
+//     session route there (#6538), the same edge the curator's policy has
+//     (hindsightEgressRule), and the one hindsight-api's ingress already admits;
 //   - TCP 443 outside the private, link-local and shared ranges, for the chat
 //     platforms the gateway dials directly (Slack, Discord) and the A2A door's
 //     token check. A NetworkPolicy cannot name a host, so the platforms are an
@@ -82,6 +86,21 @@ func publicHTTPSEgressRule() networkingv1.NetworkPolicyEgressRule {
 	}
 }
 
+// hindsightEgressRule is TCP 8888 to hindsight-api's pods in the agent's
+// namespace: the curator's edge (buildA2ACuratorEgressPolicy) and, on a
+// Hindsight install, the gateway's. One copy, so the two cannot drift apart.
+func hindsightEgressRule(agent *agentv1alpha1.PlatformAgent) networkingv1.NetworkPolicyEgressRule {
+	return networkingv1.NetworkPolicyEgressRule{
+		Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aCuratorHindsightPort)},
+		To: []networkingv1.NetworkPolicyPeer{
+			namespacedPodPeer(agent.Namespace, map[string]string{
+				"app.kubernetes.io/name":      "hindsight",
+				"app.kubernetes.io/component": "api",
+			}),
+		},
+	}
+}
+
 // buildA2AGatewayEgressPolicy renders the gateway's egress policy for the API
 // server targets and cluster DNS addresses the reconcile resolved; with none,
 // the defaults the other policies fall back to.
@@ -121,6 +140,12 @@ func buildA2AGatewayEgressPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs, d
 	}
 	if effectiveAXEnabled(agent) {
 		egress = append(egress, axGatewayEgressRules(agent)...)
+	}
+	// Hindsight only where the gateway is given its URL
+	// (buildA2AGatewayDeployment): an install without it keeps the policy
+	// as it was.
+	if memoryProviderIsHindsightBacked(resolveMemoryProvider(agent)) {
+		egress = append(egress, hindsightEgressRule(agent))
 	}
 	// The proxy's rules last (spec.proxy.egress): the gateway is given
 	// the proxy variables, so it must reach the proxy. A rule dropped

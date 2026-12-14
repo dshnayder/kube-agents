@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -18,6 +19,10 @@ const (
 	// coreAgentSkillInputKey the key of its input that names the skill.
 	coreAgentSkillTool     = "load_skill"
 	coreAgentSkillInputKey = "name"
+	// coreAgentReadTool is core-agent's file-read built-in, and
+	// coreAgentReadInputKey the key of its input that names the path.
+	coreAgentReadTool     = "read_file"
+	coreAgentReadInputKey = "path"
 )
 
 // coreAgentDriver drives core-agent-harness (a2a/cmd/core-agent-harness),
@@ -46,9 +51,10 @@ type coreAgentDriver struct {
 	// turn's envelope (WithInstructions). A profile worker has none: its
 	// persona is its instruction layer.
 	Instructions []string
-	// MaxTurns is the worker's turn budget, sent in each turn's envelope
-	// (WithMaxTurns): the harness refuses the model call past it. Zero is
-	// no cap.
+	// MaxTurns is the turn budget sent in each turn's envelope: the
+	// worker's (WithMaxTurns), or for one task the lower of that and the
+	// task's own cap (taskTurnBudget). The harness refuses the model call
+	// past it. Zero is no cap.
 	MaxTurns int
 
 	conv *coreAgentConversations
@@ -77,12 +83,18 @@ const coreAgentMaxTurnsToken = "error_max_turns" // #nosec G101 -- a failure rea
 // coreAgentSkillName is the skill a load_skill call's input names, or ""
 // when the input names none as a string.
 func coreAgentSkillName(input json.RawMessage) string {
+	return coreAgentInputString(input, coreAgentSkillInputKey)
+}
+
+// coreAgentInputString is the string value of key in a tool call's input,
+// or "" when the input has no string there.
+func coreAgentInputString(input json.RawMessage, key string) string {
 	var fields map[string]json.RawMessage
-	var name string
-	if len(input) == 0 || json.Unmarshal(input, &fields) != nil || json.Unmarshal(fields[coreAgentSkillInputKey], &name) != nil {
+	var value string
+	if len(input) == 0 || json.Unmarshal(input, &fields) != nil || json.Unmarshal(fields[key], &value) != nil {
 		return ""
 	}
-	return name
+	return value
 }
 
 func (coreAgentDriver) Harness() persona.Harness { return persona.CoreAgent }
@@ -127,7 +139,7 @@ func withTurnInstructions(d Driver, lines []string) Driver {
 
 // WithInstructions is d with the worker's system-prompt lines for core-agent,
 // which reads them from each turn's envelope; any other driver is returned as
-// it is (Claude Code gets the same lines on its argv).
+// it is.
 func WithInstructions(d Driver, lines []string) Driver {
 	if c, ok := d.(coreAgentDriver); ok {
 		c.Instructions = append([]string(nil), lines...)
@@ -144,6 +156,33 @@ func WithMaxTurns(d Driver, n int) Driver {
 		return c
 	}
 	return d
+}
+
+// taskTurnBudget is d running one task whose submission asked for at most
+// asked model calls in each of its turns (a schedule's spec.maxTurns, #8121),
+// as the worker's own budget counts them: the lower of asked and that
+// budget, so a task can lower the profile's cap and
+// never raise it. Asked zero is none, and leaves d as it is, so the budget
+// never becomes zero (which the envelope reads as no cap). A worker with no
+// budget takes the task's. A task asking more than the budget keeps the
+// budget, which is logged. Any driver but core-agent's is returned as it
+// is. The copy carries the budget into every envelope of the task: each
+// turn's process, a respawn's and a held steer's, is encoded by it.
+func taskTurnBudget(d Driver, asked int32, log *slog.Logger, task string) Driver {
+	c, ok := d.(coreAgentDriver)
+	if !ok || asked <= 0 {
+		return d
+	}
+	switch n := int(asked); {
+	case c.MaxTurns == 0 || n < c.MaxTurns:
+		c.MaxTurns = n
+	case n > c.MaxTurns:
+		if log != nil {
+			log.Info("the task asked for more model turns than the worker's budget; the budget stands",
+				"task", task, "asked", n, "budget", c.MaxTurns)
+		}
+	}
+	return c
 }
 
 // EncodeUser is the turn's envelope: the message, the policy and MCP
@@ -186,14 +225,6 @@ func (d coreAgentDriver) WithResume(argv []string, id string) []string {
 	}
 	return argv
 }
-
-// WithDelegateServerEnv reports the delegate server unconfigured: MCP
-// servers reach the harness in the Envelope.
-func (coreAgentDriver) WithDelegateServerEnv(argv []string, _, _ string) ([]string, bool) {
-	return argv, false
-}
-
-func (coreAgentDriver) ConfiguresMCP([]string) bool { return false }
 
 // ConfigDirEnv is empty: the harness reads no config directory.
 func (coreAgentDriver) ConfigDirEnv(string) string { return "" }
@@ -282,12 +313,15 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: true}}, nil
 	case coreagentwire.TypeToolCall:
 		ev := Event{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}
-		if ln.Tool == coreAgentSkillTool {
+		switch ln.Tool {
+		case coreAgentSkillTool:
 			ev.SkillCall, ev.Skill = true, coreAgentSkillName(ln.Input)
+		case coreAgentReadTool:
+			ev.ReadPath = coreAgentInputString(ln.Input, coreAgentReadInputKey)
 		}
 		return []Event{ev}, nil
 	case coreagentwire.TypeToolResult:
-		ev := Event{Kind: EventToolResult, Tool: ln.Tool, CallID: ln.ID, Text: ln.Text, Failed: ln.Failed}
+		ev := Event{Kind: EventToolResult, Tool: ln.Tool, CallID: ln.ID, Text: ln.Text, Failed: ln.Failed, ErrorClass: ln.ErrorClass}
 		if ln.Text != "" {
 			// The tool's function response for the answer's scrub, never
 			// published. As core-agent returns it, a JSON object, it goes in

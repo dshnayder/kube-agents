@@ -1,6 +1,7 @@
 """Unit tests for watcher_policy: what the broker relays for the gateway's watchers."""
 
 import json
+import sys
 import unittest
 
 import watcher_policy as w
@@ -382,6 +383,24 @@ class K8sTest(unittest.TestCase):
                 self.assertFalse(w.is_watch({"watch": [value, "1"]}))
         self.assertFalse(w.is_watch({}))
 
+    def test_watch_false_is_read_with_unicode_case_folding(self):
+        # The table has the code points that fold to `0` and to each letter of
+        # `false`, besides the character itself. The first assertion holds
+        # that casefold() takes the same ones.
+        word = "false"
+        table = {"0": set(), "f": {"F"}, "a": {"A"}, "l": {"L"}, "s": {"S", "\u017f"}, "e": {"E"}}
+        python_takes: dict[str, set[str]] = {character: set() for character in table}
+        for other in map(chr, range(sys.maxunicode + 1)):
+            folded = other.casefold()
+            if folded in python_takes and folded != other:
+                python_takes[folded].add(other)
+        self.assertEqual(table, python_takes)
+        for index, letter in enumerate(word):
+            for other in sorted(table[letter]):
+                value = word[:index] + other + word[index + 1 :]
+                with self.subTest(value=ascii(value)):
+                    self.assertFalse(w.is_watch({"watch": [value, "1"]}))
+
     def test_the_watches_client_go_actually_sends_are_allowed(self):
         # Copied from the broker's access log on a live run of the k8s-event-watcher
         # (ka-next-4, 2026-10-14): the watch-list request, the paginated list
@@ -619,6 +638,18 @@ class PlatformPubsubTest(unittest.TestCase):
         self.assertEqual(decision.rule_id, w.RULE_GCP_SUBSCRIPTION)
         self.assertEqual(decision.message, "The watcher relay reaches only the drift detector's configured subscription.")
         self.assertEqual(w.evaluate_gcp("GET", PUBSUB, "v1/" + SUB, b"", SUB).rule_id, "gcp.watcher.subscription-get")
+
+    def test_upstream_field_masks_match_cluster_projection_and_omit_client_key(self):
+        self.assertEqual(
+            w.GKE_CLUSTER_UPSTREAM_FIELDS,
+            "autopilot,controlPlaneEndpointsConfig,currentNodeCount,endpoint,location,name,status,masterAuth/clusterCaCertificate",
+        )
+        self.assertEqual(
+            w.WATCHER_ENDPOINT_UPSTREAM_FIELDS,
+            "endpoint,controlPlaneEndpointsConfig,masterAuth/clusterCaCertificate",
+        )
+        self.assertNotIn("nodePools", w.GKE_CLUSTER_UPSTREAM_FIELDS)
+        self.assertNotIn("clientKey", w.GKE_CLUSTER_UPSTREAM_FIELDS)
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ func (x *TaskExecution) PublishStatus(ctx context.Context, state TaskState, fina
 	if err != nil {
 		return err
 	}
-	return x.c.Publish(ctx, TaskEventsSubject(x.addressee, x.taskID), env)
+	return x.c.Publish(ctx, TaskEventsSubject(x.addressee, x.taskID), env, WithResend())
 }
 
 // PublishArtifact builds and publishes an artifact-update on the task's
@@ -97,7 +97,7 @@ func (x *TaskExecution) PublishArtifact(ctx context.Context, a Artifact, opts ..
 	if err != nil {
 		return err
 	}
-	return x.c.Publish(ctx, TaskEventsSubject(x.addressee, x.taskID), env)
+	return x.c.Publish(ctx, TaskEventsSubject(x.addressee, x.taskID), env, WithResend())
 }
 
 // PublishArtifactUpdate builds and publishes an artifact-update from u on the

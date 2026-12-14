@@ -26,10 +26,12 @@ import (
 // the day's newest.
 // A reply in that thread is then answered with the report as
 // <untrusted_report>, so the bridge writes only into a thread of a channel
-// this install's chat backend serves, its home channel: a write naming any
-// other channel is refused. Whether the gateway in fact posted in that
-// thread is not something the bridge can tell, so within the home channel
-// the gateway's word is taken. Nothing here starts a turn.
+// this install's chat backend serves, its home channel or a channel the
+// schedule destinations table names for the platform
+// (report_incident_destinations.go): a write naming any other channel is
+// refused. Whether the gateway in fact posted in that thread is not
+// something the bridge can tell, so within a served channel the gateway's
+// word is taken. Nothing here starts a turn.
 const (
 	// IncidentSlackHomeEnv, IncidentGchatHomeEnv, IncidentSlackHomeFileEnv
 	// and IncidentGchatHomeFileEnv name the served channels
@@ -48,11 +50,12 @@ const (
 	// incidentReportMaxBytes bounds the decoded report: the gateway cuts one
 	// at 24KiB plus a note, so anything past this is not one of its reports.
 	incidentReportMaxBytes = 32 << 10
-	// incidentStoreSource names this writer on the rows it stores: session-kv
+	// incidentStoreSource names this writer on the rows it stores when the
+	// request names no source of its own (lib.IncidentKeep.Source): session-kv
 	// lets a replace update only a row the same source wrote, so a report
 	// the relay, the kanban notifier or a triage card stored in a home
 	// thread is never overwritten by a scheduled report.
-	incidentStoreSource = "a2a-schedule"
+	incidentStoreSource = lib.IncidentSourceSchedule
 	// incidentStoreKept is session-kv's answer when the thread's row is
 	// another writer's and was left as it was.
 	incidentStoreKept = "kept"
@@ -145,7 +148,14 @@ func (b *Bridge) keepIncident(data []byte) error {
 			"platform", keep.Platform, "chat", addr.chatID, "thread", addr.threadID)
 		return errIncidentNotHosted
 	}
-	return b.storeIncident(addr, keep.Report)
+	source := incidentStoreSource
+	if keep.Source != "" {
+		if !lib.ValidIncidentSource(keep.Source) {
+			return fmt.Errorf("incident source %q is not one of the gateway's (a2a- and up to 28 of a-z, 0-9 and -)", keep.Source)
+		}
+		source = keep.Source
+	}
+	return b.storeIncident(addr, keep.Report, source)
 }
 
 // incidentStoreAddress is the (chat_id, thread_id) getIncident reads for a
@@ -191,12 +201,20 @@ func slackTS(s string) bool {
 }
 
 // hostsIncidentChat reports whether chatID is a channel this install's chat
-// backend serves on platform: its Slack or Google Chat home channel, set on
-// the CR or learned by the gateway and projected into the pod.
+// backend serves on platform: its home channel there, or a channel the
+// schedule destinations table names for platform. The table is opened only
+// for a channel that is not a home channel.
 func (b *Bridge) hostsIncidentChat(platform, chatID string) bool {
 	if chatID == "" {
 		return false
 	}
+	return b.incidentHomeChat(platform, chatID) || b.incidentDestinationChat(platform, chatID)
+}
+
+// incidentHomeChat reports whether chatID is the install's Slack or Google
+// Chat home channel, set on the CR or learned by the gateway and projected
+// into the pod.
+func (b *Bridge) incidentHomeChat(platform, chatID string) bool {
 	switch platform {
 	case lib.NotifyPlatformSlack:
 		if home := strings.TrimSpace(b.cfg.IncidentSlackHome); home != "" && home == chatID {
@@ -240,9 +258,9 @@ type incidentStoreBody struct {
 }
 
 // storeIncident writes report at addr with session-kv's POST /v1/incidents,
-// replacing the thread's earlier report.
-func (b *Bridge) storeIncident(addr incidentAddress, report string) error {
-	body, err := json.Marshal(incidentStoreBody{ChatID: addr.chatID, ThreadID: addr.threadID, Report: report, Replace: true, Source: incidentStoreSource})
+// replacing the thread's earlier report when source wrote it.
+func (b *Bridge) storeIncident(addr incidentAddress, report, source string) error {
+	body, err := json.Marshal(incidentStoreBody{ChatID: addr.chatID, ThreadID: addr.threadID, Report: report, Replace: true, Source: source})
 	if err != nil {
 		return err
 	}

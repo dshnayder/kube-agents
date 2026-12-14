@@ -2805,8 +2805,8 @@ unidentified caller gets an undifferentiated `401` rather than a reason. `CREDEN
 TokenReview usernames the broker will serve — the sandbox's ServiceAccount, which is where
 every credentialed command originates, the gateway's, because the chat relays go through
 the same listener, on every install the A2A gateway's, the A2A MCP server's own
-ServiceAccount unless `A2A_MCP_DOOR=false` (and while this `PlatformAgent` controls it), under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it) the session pods', and, with
-an `AgentProfile` bound, each profile tier's ServiceAccount. The operator grants
+ServiceAccount unless `A2A_MCP_DOOR=false` (and while this `PlatformAgent` controls it), under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it) the session pods'. A profile tier's ServiceAccount is not on it: the profile
+audience admits the identity map's keys (below). The operator grants
 the broker exactly one verb, `create` on `tokenreviews`, to do it.
 
 **The audience is per Pod, and it is what separates the callers.** The sandbox's token is
@@ -2872,7 +2872,8 @@ reaches only a proposal the install opened from its own `platform-agent/` branch
 repository, `publish` only a `platform-agent/` branch, and onto one carrying open proposals
 only when they are all the install's, and `proposal-create` only from the install's own
 `platform-agent/` branch of this repository, each named by its bare branch name (rule
-`caller.vcs-ownership`). Beyond the install's own, each write reaches only what the same task
+`caller.vcs-ownership`). None of the three reaches `platform-agent/schedule` or a branch below
+it, a schedule's branches (rule `caller.vcs-schedule-branch`). Beyond the install's own, each write reaches only what the same task
 made: a branch it published while the name was free on the remote, and a proposal it opened
 (`PROPOSAL_NOT_THIS_TASKS`, same rule), from a record the one stateful broker pod keeps in
 memory and loses on a restart, which refuses rather than permits. A profile `proposal-update` changes only the title and body; a
@@ -2889,8 +2890,8 @@ The map can come from a file instead (`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`
 Set, the file is the only source of the map. The broker checks it at most once a second, when a caller authenticates or `/metrics` is scraped.
 It binds the profile role to the map as it is now on every request, cached `TokenReview` answers included, so a
 worker a reload takes out is refused on its next request. A file that can't be read or parsed, or is blank, keeps
-the map last loaded. So does one whose SHA-256 is not `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, which the operator renders from the map it wrote, unless it only takes workers away.
-An unbind thus takes effect on the reload, and a file edited in place of the operator's can't add a worker or change one's tier. A failure is logged and counted in `kubeagents_credential_proxy_profile_gate_reload_failures_total`,
+the map last loaded. So does one whose SHA-256 is not `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, when that is set, unless it only takes workers away.
+The operator sets it, from the map it wrote, only on a broker in rollout fallback (one it can't confirm from its replicas' reports); there a file edited in place of the operator's can't add a worker or change one's tier. An unbind takes effect on the reload. A failure is logged and counted in `kubeagents_credential_proxy_profile_gate_reload_failures_total`,
 and one missing or bad at startup leaves the map empty. `kubeagents_credential_proxy_profile_gate_info` carries the loaded
 map's generation, the SHA-256 of the file's bytes, which a bad file never changes. Without `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, or with it equal to another role's audience, the broker still starts: it confers no profile role, logs an error and reports
 the generation as `unconfigured`. Each call also carries the dispatcher's signed task credential in

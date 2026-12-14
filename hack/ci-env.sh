@@ -68,7 +68,8 @@ readonly GATEWAY_LOG_MAX_BYTES=$((8 * 1024 * 1024))
 # collect_credential_proxy_evidence keeps two artifacts of every eval run,
 # green ones included: the broker's log tail (envoy-credential-proxy.log, the
 # name the failure dump always used) and one scrape of its Prometheus
-# listener (credential-proxy-metrics.prom). The log used to be taken by the
+# listener (credential-proxy-metrics.prom). It also hands that tail to
+# keep_credential_proxy_event_lines, which has an artifact of its own. The log used to be taken by the
 # failure dump alone, so a green run kept no record of the broker's admission
 # queue, and nothing in the job read the listener (the chart's PodMonitoring
 # and the operator's usage poller do, on an install that has them): the queue
@@ -104,6 +105,24 @@ readonly CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS=124
 # a listener that is not up prints its error into the artifact, which then
 # says why it holds no series.
 readonly CREDENTIAL_PROXY_METRICS_SCRAPE='import os, sys, urllib.request; port = os.environ["CREDENTIAL_PROXY_METRICS_PORT"]; sys.stdout.write(urllib.request.urlopen("http://127.0.0.1:%s/metrics" % port, timeout=10).read().decode())'
+# The per-repetition rate-limit extract's (extract_rep_forge_rate_limits below
+# says what each is for).
+readonly CREDENTIAL_PROXY_RATE_LIMIT_FILE="credential-proxy-rate-limits.json"
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MARKER="API rate limit exceeded for installation"
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX=200
+readonly CREDENTIAL_PROXY_RATE_LIMIT_BOUND_SECONDS=60
+readonly CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS=300
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES=$((64 * 1024 * 1024))
+# The broker lines a run keeps whole, from each read of its log
+# (keep_credential_proxy_event_lines below says how): the artifact, the JSON
+# field that names a line's event and the one event kept, as the broker writes
+# them (PROFILE_WRITE_EVENT_FIELD and PROFILE_VCS_WRITE_EVENT in
+# agents/platform/scripts/credential_proxy.py), and the most lines the
+# artifact takes.
+readonly CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT="credential-proxy-event-lines.jsonl"
+readonly CREDENTIAL_PROXY_EVENT_FIELD="event_type"
+readonly CREDENTIAL_PROXY_KEPT_EVENT="profile_vcs_write"
+readonly CREDENTIAL_PROXY_EVENT_LINES_MAX=5000
 
 # ─── LiteLLM log capture ─────────────────────────────────────────────────────
 # collect_litellm_log keeps the inference gateway's log as an artifact of
@@ -221,6 +240,51 @@ readonly A2A_DIAG_LOG_MAX_BYTES=$((4 * 1024 * 1024))
 # into hundreds of files. The operator renders under a dozen pods and the
 # gateway caps sessions at A2A_MAX_SESSIONS, so a healthy install is well under.
 readonly A2A_DIAG_MAX_PODS=40
+# AgentProfile workers run in their own namespace, the release namespace plus
+# this suffix (charts/kube-agents/templates/profiles-namespace.yaml; named
+# apart from hack/ci-deploy.sh's PROFILES_NAMESPACE_SUFFIX because ci-deploy.sh
+# sources this file and both are readonly). Every worker pod there carries the
+# profile's name under this label (lib.ProfileNameLabel), pool pod and Job pod
+# alike. A Job's pod is gone as soon as its task settles: the dispatcher
+# deletes the Job then (endJob, a2a/dispatch/job.go), and the Job's TTL
+# (jobTTL, a2a/dispatch/kubejobs.go) is only the fallback. So the exit dump
+# below finds the pool pods and little else, and the eval's lifetime watch
+# streams each worker pod's log while it runs instead (A2A_DIAG_PROFILE_FOLLOW_
+# below, _profile_log_follow_loop). The dump writes each pod's log to
+# a2a-profile-<profile>-<pod>.log, under the component logs' line and byte
+# caps, and the listing to a2a-profile-pods.txt. Neither is scrubbed, as no
+# component log here is. The shipped worker logs its lifecycle, refusals and
+# errors, not model turns or command output; a profile's own image logs what
+# it logs.
+readonly A2A_DIAG_PROFILES_NAMESPACE_SUFFIX="-profiles"
+readonly A2A_DIAG_PROFILE_LABEL="kubeagents.x-k8s.io/agentprofile"
+readonly A2A_DIAG_PROFILE_PODS_JSONPATH='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.kubeagents\.x-k8s\.io/agentprofile}{"\t"}{.status.containerStatuses[*].restartCount}{"\n"}{end}'
+# Its own bound, apart from A2A_DIAG_MAX_PODS: at exit the namespace holds a
+# pool pod per profile and tier, and a Job pod only for a task still running.
+readonly A2A_DIAG_MAX_PROFILE_PODS=20
+# The stream: every POLL seconds the watch lists the profiles namespace and
+# starts `kubectl logs -f` for each worker pod past Pending that it has not
+# followed yet, so a Job's log is kept up to its container's exit though the
+# pod is deleted right after. A pod that starts and is deleted inside one poll
+# is missed. Bounds: at most MAX_LIVE streams at once (a new pod waits for the
+# next poll), MAX_FOLLOWED pods over the eval, STREAM_BYTES read per
+# container (kubectl's --limit-bytes applies to each container's request), and
+# KEEP_BYTES of each pod's kept at the snapshot, as
+# profile-watch-<profile>-<pod>.log, with the list of followed pods in
+# profile-watch-pods.txt; a stream that reached its cap is marked there, since
+# its end is missing. A stream that ended with under RETRY_BELOW_BYTES written
+# (an error line) is started again on a later poll, up to TRIES starts; a
+# retry appends to the log, after a marker line. No stream has a request
+# timeout (it would cut a long task's log); each is a named pid of the loop,
+# killed with it.
+readonly A2A_DIAG_PROFILE_FOLLOW_POLL_SECONDS=5
+readonly A2A_DIAG_PROFILE_FOLLOW_JSONPATH='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.kubeagents\.x-k8s\.io/agentprofile}{"\t"}{.status.phase}{"\n"}{end}'
+readonly A2A_DIAG_PROFILE_FOLLOW_MAX_LIVE=30
+readonly A2A_DIAG_PROFILE_FOLLOW_MAX_FOLLOWED=100
+readonly A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES=$((2 * 1024 * 1024))
+readonly A2A_DIAG_PROFILE_FOLLOW_RETRY_BELOW_BYTES=1024
+readonly A2A_DIAG_PROFILE_FOLLOW_TRIES=3
+readonly A2A_DIAG_PROFILE_FOLLOW_KEEP_BYTES=$((1024 * 1024))
 # Each bus server's own view, read from its monitoring port inside its pod:
 # /jsz carries the JetStream meta cluster, and on its leader every peer with
 # current and offline, the state a stream placement counts (a create refused
@@ -311,9 +375,11 @@ readonly REPLAY_SHADOW_KUBECTL_TIMEOUT="30s"
 # shadow mode); only a trusted nightly, filed nightly, records, never a
 # nightly-untrusted one. Only REPLAY_SHADOW_NIGHTLY_RECORDER may create objects
 # in the cache bucket (docs/ci-pool-projects.md). The replay lane (EVAL_REPLAY_LANE=true, a periodic on main)
-# replays them and gates nothing. A presubmit stays in shadow mode, always:
-# the cache must never take an answer from pull-request code
+# replays them and gates nothing. A presubmit never records: the cache must
+# never take an answer from pull-request code
 # (examples/inference-replay/eval-design.md, "Who can write to the cache").
+# It stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays the base's
+# listed cases (REPLAY_PRESUBMIT_* below).
 readonly REPLAY_MODE_SHADOW="shadow"
 readonly REPLAY_MODE_RECORD="record"
 readonly REPLAY_MODE_REPLAY="replay"
@@ -331,14 +397,17 @@ readonly REPLAY_RECORD_PUBLISH_INTERVAL_SECONDS=300
 readonly REPLAY_MODE_FINAL_DEADLINE_SECONDS=240
 readonly REPLAY_MODE_STOP_WAIT_SECONDS=255
 # The lane replays what nightlies selected in the last 30 hours (the night's
-# three jobs), at most 1 GiB of it on disk. What replay serves (alternates,
-# weights, slots, variants) is chosen first; the rest holds the stored
-# messages a miss is diagnosed from, with headroom. The
-# proxy's data volume holds the cache beside its logs, and the chart's
-# replay-mode budget for those leaves room for this
-# (charts/kube-agents/templates/litellm.yaml; tests/test_chart_replay_shadow.py).
+# three jobs), under two disk budgets (fetch_cache.py, #7036). What replay
+# serves (answers, alternates, weights, slots, variants) gets 1 GiB, sized to
+# hold a day that pools two recording nights with room to spare. The stored
+# messages a miss is diagnosed from are never served and get their own
+# 512 MiB, so neither can take the other's room. The proxy's data volume holds
+# both beside its logs and store, and the chart's replay-mode budget for those
+# leaves room for this (charts/kube-agents/templates/litellm.yaml;
+# tests/test_chart_replay_shadow.py).
 readonly REPLAY_LANE_CACHE_MAX_AGE_HOURS=30
 readonly REPLAY_LANE_CACHE_MAX_BYTES=$((1024 * 1024 * 1024))
+readonly REPLAY_LANE_MESSAGE_MAX_BYTES=$((512 * 1024 * 1024))
 # A recording names the commit its checkout was at, and the lane's report the
 # commit it replayed: a full SHA-1, publish_cache.COMMIT_PATTERN. Anything else
 # goes to the collector as empty, which it takes, rather than as a value it
@@ -353,6 +422,9 @@ readonly REPLAY_LANE_COMMIT_SOURCE_MAIN="main"
 # builds by commit (--night-out), so the lane's report grades each case against
 # the night that ran the commit it replays (--newest-night).
 readonly REPLAY_LANE_NEWEST_NIGHT_FILE="newest-night.json"
+# The commit the lane's report-only anchor check (_replay_lane_check_ancestor_anchor)
+# passes to fetch_cache.py --ancestor-of: the checkout.
+readonly REPLAY_LANE_ANCESTOR_REF="HEAD"
 # The variable the chart stamps the mode into, read back the same way: the
 # deploy decides the mode once, and the eval's collector runs in that mode.
 readonly REPLAY_SHADOW_PROXY_MODE_VAR="REPLAY_MODE"
@@ -363,6 +435,50 @@ readonly REPLAY_RECORD_JOB_TYPE="periodic"
 # What prepare_replay_lane_cache reports for a Deployment it could not read.
 readonly REPLAY_SHADOW_MODE_UNREADABLE="(unreadable)"
 readonly REPLAY_SHADOW_PULL_REFS=(PULL_NUMBER PULL_BASE_REF PULL_BASE_SHA PULL_PULL_SHA PULL_REFS)
+# EVAL_REPLAY_PROXY_FROM_BASE=true (default false) builds the proxy image from
+# PULL_BASE_SHA's tree instead of the checkout's, so a pull request cannot
+# change the code that decides key equality and what to serve
+# (examples/inference-replay/eval-design.md, "The proxy can't come from the
+# pull request"). Off, the build is what it was. It changes no mode by itself
+# (stage_replay_proxy_base); EVAL_REPLAY_PRESUBMIT, which needs it, does.
+readonly REPLAY_PROXY_FROM_BASE_DEFAULT="false"
+# Where the base's files are extracted, under the repository root so the
+# Cloud Build upload carries them (cloudbuild-ci.yaml's replay-shadow-proxy
+# step builds from it), and every path hack/replay-proxy/Dockerfile copies.
+readonly REPLAY_PROXY_BASE_CONTEXT_DIR=".replay-proxy-base"
+# What the deploy log names when the base normalizer's version cannot be read.
+readonly REPLAY_PROXY_BASE_VERSION_UNREADABLE="unreadable"
+readonly REPLAY_PROXY_DOCKERFILE="hack/replay-proxy/Dockerfile"
+readonly REPLAY_PROXY_BASE_PATHS=(hack/replay-proxy agents/chat/defaults/plugins/common/redactor.py agents/platform/scripts/worker_transcript.py bench/kube_agents_bench/shell_words.py)
+# The clonerefs remote, fetched from when the base is not in the checkout.
+readonly REPLAY_PROXY_BASE_REMOTE="origin"
+# EVAL_REPLAY_PRESUBMIT=true (default false) replays a trusted nightly's answers
+# on a pull request's run, for the cases REPLAY_PRESUBMIT_CASES_FILE lists at
+# PULL_BASE_SHA, never the pull request's own copy, so a pull request cannot
+# add itself (hack/replay-proxy/README.md, "Replay in presubmits"). It needs
+# EVAL_REPLAY_PROXY_FROM_BASE=true, so the proxy, its normalizer and the fetch
+# and seed scripts are the base's too. An empty list keeps the proxy in shadow
+# mode. Unlike the replay lane, a cache it cannot fetch or seed never fails the
+# run: every request then goes live (prepare_replay_presubmit_cache).
+readonly REPLAY_PRESUBMIT_DEFAULT="false"
+# A Tide batch belongs to no one pull request: the switch changes nothing on it.
+readonly REPLAY_PRESUBMIT_BATCH_JOB_TYPE="batch"
+readonly REPLAY_PRESUBMIT_CASES_FILE="hack/eval/replay-presubmit-cases.txt"
+# Every listed case must be one the presubmit runs, in the base's roster.
+readonly REPLAY_PRESUBMIT_ROSTER_FILE="hack/eval/presubmit-cases.txt"
+readonly REPLAY_PRESUBMIT_ROSTER_ENTRY_PREFIX="./tasks/"
+readonly REPLAY_PRESUBMIT_ROSTER_ENTRY_SUFFIX="/task.yaml"
+# A case id as the proxy takes one in REPLAY_SERVE_CASES (replay_proxy.CASE_ID_RE,
+# the chart schema's serveCases pattern, fetch_cache.CASE_ID_RE;
+# tests/test_ci_replay_shadow.py holds them equal).
+readonly REPLAY_PRESUBMIT_CASE_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$'
+# The base's scripts the eval runs: fetch_cache.py and collect_shadow.py, with
+# the modules they import, all in this one directory.
+readonly REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR="hack/replay-proxy"
+# The chart value the proxy's REPLAY_SERVE_CASES comes from, a list: replay
+# serves only requests whose eval run tag names one of these cases, and every
+# other request goes live (miss role case_not_served).
+readonly REPLAY_PRESUBMIT_SERVE_CASES_VALUE="litellm.replayShadow.serveCases"
 # A bucket name of 3-63 characters (dotted names past 63 are not accepted),
 # and the shapes of the tags that become object paths.
 readonly REPLAY_SHADOW_BUCKET_RE='^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$'
@@ -572,6 +688,71 @@ collect_litellm_log() {
     | last_bytes "${LITELLM_LOG_MAX_BYTES}" "${log}" || true
 }
 
+# ─── Credential-proxy event lines (kept whole, from every read of the log) ───
+# keep_credential_proxy_event_lines <broker log file> adds, to the job's
+# CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT, each line of that file whose
+# CREDENTIAL_PROXY_EVENT_FIELD is CREDENTIAL_PROXY_KEPT_EVENT and that the
+# artifact does not hold yet, as the broker wrote it. The log artifact is the
+# end of the log, cut twice, and kubectl serves the container's current log
+# file only, so the lines of a case that ran early are in neither by the time
+# the trap reads. The read each repetition makes as it finishes
+# (extract_rep_forge_rate_limits) is earlier, and that read and the trap's
+# both feed this. The artifact holds what a read still held, so no artifact,
+# or no line for a write, does not show that no write occurred: a repetition
+# with no run directory makes no read, a read that timed out stops the job's
+# later ones, and a line the log rotated away before any read reached it is
+# in none (a repetition's `covered`, in its rate-limit file, says whether its
+# own read reached back past its start). A line more than one read saw is
+# kept once: units run in parallel against one broker, so the artifact is
+# read and appended under a lock on it. It is only ever appended to, so a
+# caller that reuses an artifact directory keeps the earlier run's lines. The
+# broker sanitises and caps every field of the kept event
+# (profile_write_record), and these are lines the log artifact already keeps
+# when they fall in its tail, in the same directory. A line the caller's read
+# cut in two is not JSON and is left out, and a last line of the artifact that
+# a stopped writer left cut is closed before the next one. Says how many
+# lines it added, when it found any new; at CREDENTIAL_PROXY_EVENT_LINES_MAX
+# lines it adds none and says how many of this read's it left out. Never
+# fails the caller.
+keep_credential_proxy_event_lines() {
+  local source="$1"
+  [ -n "${source}" ] && [ -f "${source}" ] || return 0
+  local artifact_dir="${ARTIFACTS:-/tmp/artifacts}"
+  python3 -c '
+import fcntl, json, os, sys
+source, out, field, event, cap = sys.argv[1:6]
+found = []
+with open(source, encoding="utf-8", errors="replace") as handle:
+    for line in handle:
+        if event not in line:
+            continue
+        line = line.rstrip("\n")
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get(field) == event:
+            found.append(line)
+if not found:
+    sys.exit(0)
+os.makedirs(os.path.dirname(out), exist_ok=True)
+with open(out, "a+", encoding="utf-8", errors="replace") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    handle.seek(0)
+    text = handle.read()
+    kept = set(text.split("\n"))
+    new = [line for line in dict.fromkeys(found) if line not in kept]
+    added = new[:max(int(cap) - text.count("\n"), 0)]
+    if added:
+        handle.write(("\n" if text and not text.endswith("\n") else "") + "".join(line + "\n" for line in added))
+if new:
+    print("credential-proxy event lines: added=%d left_out_of_this_read=%d" % (len(added), len(new) - len(added)))
+' "${source}" "${artifact_dir}/${CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT}" "${CREDENTIAL_PROXY_EVENT_FIELD}" \
+    "${CREDENTIAL_PROXY_KEPT_EVENT}" "${CREDENTIAL_PROXY_EVENT_LINES_MAX}" \
+    || echo "note: no credential-proxy event lines kept from this read" >&2
+  return 0
+}
+
 # ─── Credential-proxy evidence (runs on PASS as well as on failure) ──────────
 # The CREDENTIAL_PROXY_ constants above say what and why. Same contract as
 # collect_gateway_log: every command ends in `|| true`, so `$?` is left for
@@ -603,6 +784,9 @@ collect_credential_proxy_evidence() {
   "${kctl[@]}" logs "${CREDENTIAL_PROXY_DEPLOYMENT}" -c "${CREDENTIAL_PROXY_CONTAINER}" -n "${ns}" \
     --tail="${CREDENTIAL_PROXY_LOG_TAIL_LINES}" 2>&1 \
     | last_bytes "${CREDENTIAL_PROXY_LOG_MAX_BYTES}" "${log}" || true
+  # The kept event's lines since the last repetition's read, which this tail
+  # still holds.
+  keep_credential_proxy_event_lines "${log}"
   local bound=(timeout --foreground "${CREDENTIAL_PROXY_SCRAPE_BOUND_SECONDS}")
   command -v timeout >/dev/null 2>&1 || bound=()
   local scrape_status=0
@@ -615,6 +799,136 @@ collect_credential_proxy_evidence() {
     [ "${scrape_status}" -eq "${CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS}" ] && why="timed out after ${CREDENTIAL_PROXY_SCRAPE_BOUND_SECONDS}s"
     echo "note: the metrics scrape ${why}; the series above, if any, are what reached this file before that" >> "${metrics}" || true
   fi
+}
+
+# ─── Per-repetition forge rate-limit extract (#8277) ─────────────────────────
+# extract_rep_forge_rate_limits <run-dir> <start-ms> <end-ms> writes, into one
+# repetition's run directory, the credential proxy's own record of the forge
+# refusing the GitHub App installation on its rate limit inside that
+# repetition's window (CREDENTIAL_PROXY_RATE_LIMIT_FILE). The grader's
+# forge-infrastructure carve-out reads the refusal from the trajectory and the
+# reply, both written inside the agent's sandbox; the broker's log is written
+# outside it, so the carve-out also needs a matching line here
+# (_credential_proxy_recorded_the_rate_limit_on in
+# bench/kube_agents_bench/scoring.py). It is a time-window match: units run
+# in parallel against one broker, so a refusal in the window
+# may be another case's. Each entry carries the repositories the refused mint
+# named, when the helper output the broker kept still holds them (it keeps the
+# last FORGE_HELPER_LOG_DETAIL_CHARS), so an empty list means "not known", not
+# "another repository".
+#
+# A line counts only when the broker's own logger wrote it at WARNING, its
+# message opens with the broker's helper-failure prefix ("github <action>
+# exited <n>: ") and carries the rate-limit marker: a marker echoed inside
+# some other line, such as a command's error text, does not.
+#
+# Run by the unit as its repetition finishes (hack/ci-eval-pr.sh
+# run_one_unit), while the window is still in the broker's current log and
+# outside the grading lock. Only the matching lines' timestamps, helper action
+# and repository names are written, never a slice of the log or any message
+# text: the broker's log is an artifact-leak surface. (The same read feeds the
+# job's event-line artifact, outside the run directory:
+# keep_credential_proxy_event_lines above.) The read starts
+# CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS before the window, so
+# `covered` can say whether the log reaches back past its start (false after
+# a broker restart or a log rotation inside the window); `log_truncated` says
+# the read hit its byte cap. A read that failed writes `collected: false` with
+# kubectl's exit status and nothing else, and a read that timed out stops the
+# job's later reads (the unreachable marker in CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE,
+# when the caller sets it). No file, an unparsable one, or `collected: false`
+# means no corroboration. Each extract prints one summary line (counts only) for
+# the repetition's log, so a run's artifacts show it ran (the event-line keep
+# adds a line of its own when it finds new lines). The file is replaced atomically (os.replace swaps a
+# link at its name rather than writing through it). Never fails the caller.
+extract_rep_forge_rate_limits() {
+  local run_dir="$1" start_ms="$2" end_ms="$3"
+  [ -n "${run_dir}" ] && [ -d "${run_dir}" ] || return 0
+  case "${start_ms}${end_ms}" in *[!0-9]* | "") return 0 ;; esac
+  [ "${start_ms}" -gt 0 ] && [ "${end_ms}" -gt "${start_ms}" ] || return 0
+  local out="${run_dir}/${CREDENTIAL_PROXY_RATE_LIMIT_FILE}"
+  rm -f "${out}" "${out}.tmp" 2>/dev/null || true
+  local skip="${CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE:-}"
+  local ns="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}"
+  local kctl=(kubectl)
+  if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
+    kctl+=(--context "${AGENT_CLUSTER_CONTEXT}")
+  fi
+  local bound=(timeout -k 5 --foreground "${CREDENTIAL_PROXY_RATE_LIMIT_BOUND_SECONDS}")
+  command -v timeout >/dev/null 2>&1 || bound=()
+  local since status=0 logs
+  since="$(date -u -d "@$((start_ms / 1000 - CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS))" +%Y-%m-%dT%H:%M:%SZ)" || return 0
+  logs="$(mktemp)" || return 0
+  if [ -n "${skip}" ] && [ -e "${skip}" ]; then
+    status="${CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS}"
+  else
+    ${bound[@]+"${bound[@]}"} "${kctl[@]}" logs "${CREDENTIAL_PROXY_DEPLOYMENT}" -c "${CREDENTIAL_PROXY_CONTAINER}" \
+      -n "${ns}" --since-time="${since}" --limit-bytes="${CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES}" \
+      --request-timeout="${CREDENTIAL_PROXY_REQUEST_TIMEOUT}" > "${logs}" 2>/dev/null || status=$?
+    if [ "${status}" -eq "${CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS}" ] && [ -n "${skip}" ]; then
+      : > "${skip}" 2>/dev/null || true
+    fi
+  fi
+  python3 -c '
+import datetime, json, os, re, sys
+logs, out, start, end, status, marker, cap, limit = sys.argv[1:9]
+start, end, status, cap, limit = int(start), int(end), int(status), int(cap), int(limit)
+prefix = re.compile(r"github ([a-z -]+) exited [0-9]+: ")
+def stamp_ms(entry):
+    stamp = datetime.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("no zone")
+    return int(stamp.timestamp() * 1000)
+record = {"version": 1, "collected": status == 0, "window_ms": [start, end]}
+if status:
+    record["kubectl_exit"] = status
+else:
+    refusals, truncated, earliest = [], False, None
+    with open(logs, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+                ms = stamp_ms(entry)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if earliest is None:
+                earliest = ms
+            if marker not in line or not start <= ms <= end:
+                continue
+            message = entry.get("message")
+            if entry.get("logger") != "credential-proxy" or entry.get("severity") != "WARNING":
+                continue
+            if not isinstance(message, str) or marker not in message:
+                continue
+            action = prefix.match(message)
+            if action is None:
+                continue
+            if len(refusals) == cap:
+                truncated = True
+                break
+            repos = re.search(r"repositories: \[([^\]]*)\]", message)
+            names = re.findall(r"[A-Za-z0-9._-]+", repos.group(1)) if repos else []
+            refusals.append({"timestamp": entry["timestamp"], "action": action.group(1), "repositories": names})
+    record["covered"] = earliest is not None and earliest <= start
+    record["log_truncated"] = os.path.getsize(logs) >= limit
+    record["refusals"] = refusals
+    record["truncated"] = truncated
+with open(out + ".tmp", "x", encoding="utf-8") as handle:
+    json.dump(record, handle, indent=2)
+    handle.write("\n")
+os.replace(out + ".tmp", out)
+print("credential-proxy rate-limit extract: collected=%s refusals=%d covered=%s" % (
+    str(record["collected"]).lower(), len(record.get("refusals", [])), str(record.get("covered", False)).lower()))
+' "${logs}" "${out}" "${start_ms}" "${end_ms}" "${status}" \
+    "${CREDENTIAL_PROXY_RATE_LIMIT_MARKER}" "${CREDENTIAL_PROXY_RATE_LIMIT_MAX}" \
+    "${CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES}" \
+    || { rm -f "${out}.tmp" 2>/dev/null; echo "note: no credential-proxy rate-limit extract for ${run_dir}" >&2; }
+  # The same read feeds the job's event-line artifact: it is earlier than the
+  # trap's, so it can hold a line the trap's tail has lost. Whatever the read's
+  # status: the keep takes whole JSON lines of its one event and nothing else,
+  # so what a read that failed part-way did return is still worth keeping.
+  keep_credential_proxy_event_lines "${logs}"
+  rm -f "${logs}"
+  return 0
 }
 
 # ─── Inference-replay shadow mode: the switch and the job's tags ──────────────
@@ -661,7 +975,11 @@ collect_credential_proxy_evidence() {
 #   unless EVAL_REPLAY_RECORD=false. Anything else stays in shadow mode with a
 #   note; EVAL_REPLAY_RECORD=true makes that an error instead. A postsubmit or
 #   a presubmit never records, and a batch run gets no proxy at all.
-# - shadow, otherwise.
+# - shadow, otherwise. EVAL_REPLAY_PRESUBMIT=true on a pull request's run
+#   (_resolve_replay_presubmit, every refusal an error) sets
+#   REPLAY_PRESUBMIT_ACTIVE and leaves the mode shadow here:
+#   resolve_replay_presubmit_cases turns it to replay once it has read a
+#   non-empty case list from PULL_BASE_SHA.
 _replay_shadow_unusable() {
   if [ "${REPLAY_SHADOW_EXPLICIT}" = "true" ]; then
     echo "ERROR: EVAL_REPLAY_SHADOW=true $1" >&2
@@ -776,6 +1094,75 @@ _replay_cache_bucket() {
   echo "${bucket}"
 }
 
+# The presubmit replay switch's half of resolve_replay_shadow: what
+# EVAL_REPLAY_PRESUBMIT=true needs, every refusal an error, since a job that
+# sets it asked for replay by name. It replays only on a pull request's run,
+# with the proxy and scripts built from PULL_BASE_SHA, never beside the lane,
+# never recording, and only with the eval run tags REPLAY_SERVE_CASES matches.
+# A batch run is the exception: it belongs to no one pull request, so the
+# switch changes nothing there and resolve_replay_shadow leaves it without a
+# proxy, as it does with the switch off.
+_resolve_replay_presubmit() {
+  local ref
+  [ "${JOB_TYPE:-}" != "${REPLAY_PRESUBMIT_BATCH_JOB_TYPE}" ] || return 0
+  if [ "${EVAL_REPLAY_LANE:-false}" = "true" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true with EVAL_REPLAY_LANE=true: the lane replays on main and gates nothing, a presubmit replays on its pull request's base; set one." >&2
+    return 1
+  fi
+  if [ "${EVAL_REPLAY_RECORD:-}" = "true" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true with EVAL_REPLAY_RECORD=true: a pull request's run never writes the shared replay cache." >&2
+    return 1
+  fi
+  if [ "${EVAL_REPLAY_SHADOW:-}" = "false" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true replays through the proxy, which EVAL_REPLAY_SHADOW=false turns off." >&2
+    return 1
+  fi
+  if [ -n "${RC_COMMIT_SHA:-}" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true on a release-candidate run (RC_COMMIT_SHA is set): that path builds no proxy image and has no pull request." >&2
+    return 1
+  fi
+  case "${JOB_TYPE:-}" in
+  presubmit) ;;
+  "")
+    if [ "${EVAL_REPLAY_SHADOW_JOB_KIND:-}" != "${REPLAY_SHADOW_KIND_PRESUBMIT}" ]; then
+      echo "ERROR: EVAL_REPLAY_PRESUBMIT=true outside Prow (JOB_TYPE unset) needs EVAL_REPLAY_SHADOW_JOB_KIND=${REPLAY_SHADOW_KIND_PRESUBMIT}, not '${EVAL_REPLAY_SHADOW_JOB_KIND:-}'." >&2
+      return 1
+    fi
+    ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true runs only on a pull request's run (JOB_TYPE=presubmit), not with JOB_TYPE='${JOB_TYPE}'." >&2
+    return 1
+    ;;
+  esac
+  if ! [[ "${PULL_NUMBER:-}" =~ ${REPLAY_SHADOW_PR_RE} ]]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs PULL_NUMBER, a pull request number, not '${PULL_NUMBER:-}'." >&2
+    return 1
+  fi
+  for ref in PULL_BASE_SHA PULL_PULL_SHA; do
+    if ! [[ "${!ref:-}" =~ ${REPLAY_COMMIT_RE} ]]; then
+      echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs ${ref}, a full commit SHA; got '${!ref:-}'." >&2
+      return 1
+    fi
+  done
+  if [ "${EVAL_REPLAY_PROXY_FROM_BASE:-${REPLAY_PROXY_FROM_BASE_DEFAULT}}" != "true" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs EVAL_REPLAY_PROXY_FROM_BASE=true: a proxy that serves saved answers is built from PULL_BASE_SHA, never the pull request (examples/inference-replay/eval-design.md, \"The proxy can't come from the pull request\")." >&2
+    return 1
+  fi
+  if [ "${EVAL_RUN_TAGS:-true}" = "false" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true with EVAL_RUN_TAGS=false: replay serves only requests whose eval run tag names a listed case." >&2
+    return 1
+  fi
+  if ! [[ "${BUILD_ID:-}" =~ ${REPLAY_SHADOW_BUILD_RE} ]]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs BUILD_ID (letters, digits, '.', '_', '-'), which names the run in the bucket; got '${BUILD_ID:-}'." >&2
+    return 1
+  fi
+  if [ -z "${PROJECT_ID:-}" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs PROJECT_ID, the eval project every line is tagged with." >&2
+    return 1
+  fi
+  return 0
+}
+
 # The kind hack/ci-deploy.sh stamped on the proxy (REPLAY_SHADOW_PROXY_KIND_VAR on
 # REPLAY_SHADOW_DEPLOYMENT), or nothing when it can't be read.
 _replay_shadow_deployed_kind() {
@@ -791,12 +1178,22 @@ resolve_replay_shadow() {
   REPLAY_SHADOW_PR=""
   REPLAY_SHADOW_MODE="${REPLAY_MODE_SHADOW}"
   REPLAY_CACHE_BUCKET=""
+  REPLAY_PRESUBMIT_ACTIVE="false"
+  REPLAY_PRESUBMIT_CASES=""
   REPLAY_SHADOW_EXPLICIT="false"
   [ -z "${EVAL_REPLAY_SHADOW:-}" ] || REPLAY_SHADOW_EXPLICIT="true"
   case "${EVAL_REPLAY_LANE:-false}" in
   true | false) ;;
   *)
     echo "ERROR: EVAL_REPLAY_LANE='${EVAL_REPLAY_LANE}' must be true or false." >&2
+    return 1
+    ;;
+  esac
+  case "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" in
+  false) ;;
+  true) _resolve_replay_presubmit || return 1 ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT='${EVAL_REPLAY_PRESUBMIT}' must be true or false." >&2
     return 1
     ;;
   esac
@@ -943,6 +1340,91 @@ resolve_replay_shadow() {
   REPLAY_SHADOW_PR="${pr}"
   REPLAY_SHADOW_MODE="${mode}"
   REPLAY_CACHE_BUCKET="${cache_bucket}"
+  if [ "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" = "true" ] && [ "${kind}" = "${REPLAY_SHADOW_KIND_PRESUBMIT}" ]; then
+    REPLAY_PRESUBMIT_ACTIVE="true"
+  fi
+  return 0
+}
+
+# Prints the entries of a roster file's text on stdin, the way
+# scripts/eval_rosters.py's entries() reads them: `#` starts a comment, blank
+# lines are skipped, each entry is trimmed.
+_replay_roster_entries() {
+  local line
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -z "${line}" ] || printf '%s\n' "${line}"
+  done
+}
+
+# _replay_base_commit_present <repo> <sha>: makes sure the commit is in the
+# checkout, fetching it from REPLAY_PROXY_BASE_REMOTE when it is not (a shallow
+# clone). Returns 1, with the reason, when it cannot be had.
+_replay_base_commit_present() {
+  local repo="$1" sha="$2"
+  if ! git -C "${repo}" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    local depth=()
+    [ "$(git -C "${repo}" rev-parse --is-shallow-repository 2>/dev/null)" != "true" ] || depth=(--depth=1)
+    git -C "${repo}" fetch --quiet --no-tags ${depth[@]+"${depth[@]}"} "${REPLAY_PROXY_BASE_REMOTE}" "${sha}" || true
+    if ! git -C "${repo}" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+      echo "ERROR: PULL_BASE_SHA=${sha} is not in this checkout and could not be fetched from ${REPLAY_PROXY_BASE_REMOTE}; the pull request's own files are not used instead." >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# resolve_replay_presubmit_cases <repo>: under REPLAY_PRESUBMIT_ACTIVE (set by
+# resolve_replay_shadow), reads REPLAY_PRESUBMIT_CASES_FILE from PULL_BASE_SHA's
+# tree, never the checkout, so a pull request cannot add itself, and checks
+# each entry as the other roster files are checked: a case id, listed once, and
+# in the base's REPLAY_PRESUBMIT_ROSTER_FILE. A non-empty list sets
+# REPLAY_PRESUBMIT_CASES (comma-separated), REPLAY_SHADOW_MODE=replay and
+# REPLAY_CACHE_BUCKET. An empty list, or a base that predates the file, leaves
+# the proxy in shadow mode, with one line saying so. A no-op otherwise. Returns
+# 1, with the reason, when the base cannot be read or an entry is refused.
+resolve_replay_presubmit_cases() {
+  local repo="$1" sha="${PULL_BASE_SHA:-}" listing roster entry cache_bucket
+  local cases=()
+  REPLAY_PRESUBMIT_CASES=""
+  [ "${REPLAY_PRESUBMIT_ACTIVE:-false}" = "true" ] || return 0
+  _replay_base_commit_present "${repo}" "${sha}" || return 1
+  if ! git -C "${repo}" cat-file -e "${sha}:${REPLAY_PRESUBMIT_CASES_FILE}" 2>/dev/null; then
+    echo "Replay in presubmits: PULL_BASE_SHA=${sha} has no ${REPLAY_PRESUBMIT_CASES_FILE}, so nothing is replayed; the proxy stays in shadow mode."
+    return 0
+  fi
+  if ! listing="$(git -C "${repo}" show "${sha}:${REPLAY_PRESUBMIT_CASES_FILE}" | _replay_roster_entries)" \
+    || ! roster="$(git -C "${repo}" show "${sha}:${REPLAY_PRESUBMIT_ROSTER_FILE}" | _replay_roster_entries)"; then
+    echo "ERROR: could not read ${REPLAY_PRESUBMIT_CASES_FILE} and ${REPLAY_PRESUBMIT_ROSTER_FILE} at PULL_BASE_SHA=${sha}." >&2
+    return 1
+  fi
+  while IFS= read -r entry; do
+    [ -n "${entry}" ] || continue
+    if ! [[ "${entry}" =~ ${REPLAY_PRESUBMIT_CASE_RE} ]]; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is not a case id (one per line: a task's directory under bench/tasks/)." >&2
+      return 1
+    fi
+    if ! grep -qxF -- "${REPLAY_PRESUBMIT_ROSTER_ENTRY_PREFIX}${entry}${REPLAY_PRESUBMIT_ROSTER_ENTRY_SUFFIX}" <<<"${roster}"; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is not in ${REPLAY_PRESUBMIT_ROSTER_FILE}; only a case the presubmit runs is replayed." >&2
+      return 1
+    fi
+    if [ "${#cases[@]}" -gt 0 ] && grep -qxF -- "${entry}" <<<"$(printf '%s\n' "${cases[@]}")"; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is listed twice; a case is listed once." >&2
+      return 1
+    fi
+    cases+=("${entry}")
+  done <<< "${listing}"
+  if [ "${#cases[@]}" -eq 0 ]; then
+    echo "Replay in presubmits: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha} lists no case, so nothing is replayed; the proxy stays in shadow mode."
+    return 0
+  fi
+  cache_bucket="$(_replay_cache_bucket)" || return 1
+  REPLAY_PRESUBMIT_CASES="$(IFS=,; echo "${cases[*]}")"
+  REPLAY_SHADOW_MODE="${REPLAY_MODE_REPLAY}"
+  REPLAY_CACHE_BUCKET="${cache_bucket}"
+  echo "Replay in presubmits: the proxy replays the nightly's answers for ${#cases[@]} case(s) ${REPLAY_PRESUBMIT_CASES_FILE} lists at PULL_BASE_SHA=${sha}: ${REPLAY_PRESUBMIT_CASES}; every other request goes live."
   return 0
 }
 
@@ -975,13 +1457,80 @@ replay_shadow_helm_args() {
     )
     ;;
   "${REPLAY_MODE_REPLAY}")
+    # A presubmit replays only the cases it read from its base; the proxy
+    # serves every request when the list is empty, so an empty one never
+    # reaches the chart.
+    if [ "${REPLAY_SHADOW_KIND}" = "${REPLAY_SHADOW_KIND_PRESUBMIT}" ] && [ -z "${REPLAY_PRESUBMIT_CASES:-}" ]; then
+      echo "ERROR: a presubmit proxy in replay mode with no case list (resolve_replay_presubmit_cases); it would serve every request." >&2
+      REPLAY_SHADOW_HELM_ARGS=()
+      return 1
+    fi
     REPLAY_SHADOW_HELM_ARGS+=(
       --set-string "litellm.replayShadow.mode=${REPLAY_MODE_REPLAY}"
       --set-string "litellm.replayShadow.cacheDir=${REPLAY_CACHE_POD_DIR}"
       --set "litellm.replayShadow.allowServe=true"
     )
+    if [ "${REPLAY_SHADOW_KIND}" = "${REPLAY_SHADOW_KIND_PRESUBMIT}" ]; then
+      # One indexed --set-string per case: each stays a string, and no comma
+      # reaches Helm's own --set splitting.
+      local case_id index=0
+      local -a case_ids
+      IFS=, read -r -a case_ids <<< "${REPLAY_PRESUBMIT_CASES}"
+      for case_id in "${case_ids[@]}"; do
+        REPLAY_SHADOW_HELM_ARGS+=(--set-string "${REPLAY_PRESUBMIT_SERVE_CASES_VALUE}[${index}]=${case_id}")
+        index=$((index + 1))
+      done
+    fi
     ;;
   esac
+}
+
+# stage_replay_proxy_base <repo root>: under EVAL_REPLAY_PROXY_FROM_BASE=true,
+# extracts the files the proxy image copies from PULL_BASE_SHA into
+# <repo root>/REPLAY_PROXY_BASE_CONTEXT_DIR and sets
+# REPLAY_SHADOW_CONTEXT_SUBSTITUTION to the Cloud Build substitution that
+# builds from there. Empty otherwise, so the build is what it was. Without
+# PULL_BASE_SHA (a periodic) it is an error rather than a no-op: the switch
+# asks for a base the run does not have, and a job that sets it expecting a
+# pinned proxy must not get the checkout's in silence. A base the checkout
+# lacks (a shallow clone) is fetched from REPLAY_PROXY_BASE_REMOTE
+# (_replay_base_commit_present); one that cannot be fetched is an error, never
+# a fall-back to the checkout's tree.
+stage_replay_proxy_base() {
+  local repo="$1" sha out version
+  REPLAY_SHADOW_CONTEXT_SUBSTITUTION=""
+  case "${EVAL_REPLAY_PROXY_FROM_BASE:-${REPLAY_PROXY_FROM_BASE_DEFAULT}}" in
+  false) return 0 ;;
+  true) ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_PROXY_FROM_BASE='${EVAL_REPLAY_PROXY_FROM_BASE}' must be true or false." >&2
+    return 1
+    ;;
+  esac
+  if [ "${REPLAY_SHADOW_ACTIVE:-false}" != "true" ]; then
+    echo "Replay proxy from base: no proxy is built on this run; EVAL_REPLAY_PROXY_FROM_BASE=true has nothing to pin." >&2
+    return 0
+  fi
+  sha="${PULL_BASE_SHA:-}"
+  if ! [[ "${sha}" =~ ${REPLAY_COMMIT_RE} ]]; then
+    echo "ERROR: EVAL_REPLAY_PROXY_FROM_BASE=true needs PULL_BASE_SHA, a full commit SHA; got '${sha}'. Unset the switch on a run with no base." >&2
+    return 1
+  fi
+  _replay_base_commit_present "${repo}" "${sha}" || return 1
+  out="${repo}/${REPLAY_PROXY_BASE_CONTEXT_DIR}"
+  rm -rf "${out:?}"
+  mkdir -p "${out}"
+  if ! git -C "${repo}" archive "${sha}" "${REPLAY_PROXY_BASE_PATHS[@]}" | tar -x -C "${out}" \
+    || [ ! -f "${out}/${REPLAY_PROXY_DOCKERFILE}" ]; then
+    echo "ERROR: could not extract the replay proxy's files at PULL_BASE_SHA=${sha} into ${out}." >&2
+    return 1
+  fi
+  # The version the base's normalizer keys with, read from its own constant.
+  version="$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import normalizer; print(normalizer.NORMALIZER_VERSION)' \
+    "${out}/hack/replay-proxy" 2>/dev/null)" || version="${REPLAY_PROXY_BASE_VERSION_UNREADABLE}"
+  echo "Replay proxy from base: building from PULL_BASE_SHA=${sha} (hack/replay-proxy tree $(git -C "${repo}" rev-parse "${sha}:hack/replay-proxy"), NORMALIZER_VERSION ${version})"
+  # shellcheck disable=SC2034 # read by hack/ci-deploy.sh, which sources this file
+  REPLAY_SHADOW_CONTEXT_SUBSTITUTION=",_REPLAY_SHADOW_PROXY_CONTEXT=${REPLAY_PROXY_BASE_CONTEXT_DIR}"
 }
 
 # The chart value that turns on per-request eval run tags
@@ -1067,6 +1616,17 @@ start_replay_shadow_collector() {
     echo "WARNING: the shadow proxy's collector is not started (the setting above); this run's proxy lines stay in the cluster and are lost with it." >&2
     return 0
   fi
+  # resolve_replay_shadow put a presubmit back in shadow mode; the base's case
+  # list, as prepare_replay_presubmit_cache read it, decides. Its lines were
+  # printed there, so only a failed re-read says anything here.
+  if [ "${REPLAY_PRESUBMIT_ACTIVE}" = "true" ]; then
+    local presubmit_repo
+    presubmit_repo="$(git -C "${REPLAY_CHECKOUT_DIR:-}" rev-parse --show-toplevel 2>/dev/null)" || presubmit_repo=""
+    if [ -z "${REPLAY_CHECKOUT_DIR:-}" ] || [ -z "${presubmit_repo}" ] \
+      || ! resolve_replay_presubmit_cases "${presubmit_repo}" >/dev/null 2>&1; then
+      echo "WARNING: replay in presubmits: could not re-read ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA; the collector starts from shadow mode." >&2
+    fi
+  fi
   [ "${REPLAY_SHADOW_ACTIVE}" = "true" ] || return 0
   local tool
   for tool in python3 gcloud kubectl; do
@@ -1133,6 +1693,15 @@ start_replay_shadow_collector() {
       mode="${REPLAY_MODE_SHADOW}"
     fi
   fi
+  # A presubmit's replay proxy is collected as the lane's is, in replay mode
+  # with the directory prepare_replay_presubmit_cache filled (an empty one when
+  # the fetch brought nothing). Without one (the base's scripts could not be
+  # extracted) it is collected as shadow, which needs no seed.
+  if [ "${mode}" = "${REPLAY_MODE_REPLAY}" ] && [ "${REPLAY_SHADOW_KIND}" = "${REPLAY_SHADOW_KIND_PRESUBMIT}" ] \
+    && [ -z "${REPLAY_LANE_SEED_DIR:-}" ]; then
+    echo "Replay in presubmits: no cache directory was prepared, so the collector runs in shadow mode and seeds no pod." >&2
+    mode="${REPLAY_MODE_SHADOW}"
+  fi
   local args=(
     --namespace "${namespace}"
     --selector "${REPLAY_SHADOW_POD_SELECTOR}"
@@ -1161,6 +1730,8 @@ start_replay_shadow_collector() {
       --commit "$(_replay_checkout_commit)")
     ;;
   "${REPLAY_MODE_REPLAY}")
+    # The lane and a presubmit's replay alike (prepare_replay_presubmit_cache
+    # leaves the nightly runs and newest night unset).
     args+=(--mode "${mode}" --keep-dir "${REPLAY_KEEP_DIR}" --cache-subdir "${REPLAY_CACHE_SUBDIR}"
       --seed-dir "${REPLAY_LANE_SEED_DIR:-}" --verdicts-dir "${artifact_dir}"
       --nightly-runs "${REPLAY_LANE_NIGHTLY_RUNS:-}" --newest-night "${REPLAY_LANE_NEWEST_NIGHT:-}"
@@ -1211,13 +1782,58 @@ prepare_replay_lane_cache() {
   mkdir -p "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}" || return 1
   if ! python3 "${REPLAY_CACHE_FETCH_SCRIPT}" --bucket "${REPLAY_CACHE_BUCKET}" --dest "${REPLAY_LANE_SEED_DIR}" \
     --runs-out "${REPLAY_LANE_NIGHTLY_RUNS}" --night-out "${REPLAY_LANE_NEWEST_NIGHT}" --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" \
-    --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --forge "${EVAL_FORGE:-}" \
+    --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}" \
+    --forge "${EVAL_FORGE:-}" \
     < /dev/null; then
     echo "ERROR: the replay lane found nothing to replay in gs://${REPLAY_CACHE_BUCKET} from the last ${REPLAY_LANE_CACHE_MAX_AGE_HOURS}h of nightlies at this checkout's normalizer version, refused what it found, or could not list it (the summary line above says which, by its error class)." >&2
     return 1
   fi
   echo "Replay lane: the cache is fetched; no proxy pod holds it until seed_replay_lane_cache."
+  _replay_lane_check_ancestor_anchor
   return 0
+}
+
+# Report-only: whether fetch_cache.py --print-commit --ancestor-of HEAD, the
+# anchor a run whose checkout is older than the newest night will use, picks
+# the commit this job checked out. That holds only when the job is on a
+# recording commit (REPLAY_LANE_COMMIT_SOURCE=recording), the checkout being its
+# own ancestor; on main it only says so. A disagreement or a failed call only
+# warns: it never changes the checkout, the fetch or the verdict.
+_replay_lane_check_ancestor_anchor() {
+  local checkout ancestor
+  if [ "${REPLAY_LANE_COMMIT_SOURCE:-}" != "${REPLAY_LANE_COMMIT_SOURCE_RECORDING}" ]; then
+    echo "Replay lane: the ancestor anchor check does not apply: REPLAY_LANE_COMMIT_SOURCE is '${REPLAY_LANE_COMMIT_SOURCE:-}', not ${REPLAY_LANE_COMMIT_SOURCE_RECORDING}, so the checkout is no recording night's commit."
+    return 0
+  fi
+  checkout="$(_replay_checkout_commit)"
+  ancestor="$(python3 "${REPLAY_CACHE_FETCH_SCRIPT}" --bucket "${REPLAY_CACHE_BUCKET}" --print-commit \
+    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" --forge "${EVAL_FORGE:-}" \
+    --ancestor-of "${REPLAY_LANE_ANCESTOR_REF}" --repo "${REPLAY_CHECKOUT_DIR:-${PWD}}" < /dev/null)" || ancestor=""
+  if [ -n "${checkout}" ] && [ "${checkout}" = "${ancestor}" ]; then
+    echo "Replay lane: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) agrees with the checkout: ${checkout}."
+  else
+    echo "WARNING: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) printed '${ancestor}' where the checkout is '${checkout}'; report-only, the lane goes on unchanged." >&2
+  fi
+  return 0
+}
+
+# _replay_seed_once <collect_shadow.py> <keep dir> <seed dir>: one
+# collect_shadow.py --seed-once pass over every live proxy pod, in replay mode.
+# Returns its status; the caller decides whether a failure fails the run (the
+# lane) or only warns (a presubmit).
+_replay_seed_once() {
+  local script="$1" keep_dir="$2" seed_dir="$3"
+  local namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}"
+  local args=(
+    --namespace "${namespace}" --selector "${REPLAY_SHADOW_POD_SELECTOR}" --container "${REPLAY_SHADOW_CONTAINER}"
+    --bucket "${REPLAY_SHADOW_BUCKET}" --kind "${REPLAY_SHADOW_KIND}" --build "${REPLAY_SHADOW_BUILD}"
+    --mode "${REPLAY_MODE_REPLAY}" --keep-dir "${keep_dir}" --cache-subdir "${REPLAY_CACHE_SUBDIR}"
+    --seed-dir "${seed_dir}" --seed-once
+  )
+  if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
+    args+=(--context "${AGENT_CLUSTER_CONTEXT}")
+  fi
+  python3 "${script}" "${args[@]}" < /dev/null
 }
 
 # Seeds every live proxy pod with what prepare_replay_lane_cache fetched
@@ -1231,21 +1847,88 @@ prepare_replay_lane_cache() {
 seed_replay_lane_cache() {
   [ "${EVAL_REPLAY_LANE:-false}" = "true" ] || return 0
   [ -n "${REPLAY_LANE_SEED_DIR:-}" ] || return 0
-  local namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}"
-  local args=(
-    --namespace "${namespace}" --selector "${REPLAY_SHADOW_POD_SELECTOR}" --container "${REPLAY_SHADOW_CONTAINER}"
-    --bucket "${REPLAY_SHADOW_BUCKET}" --kind "${REPLAY_SHADOW_KIND}" --build "${REPLAY_SHADOW_BUILD}"
-    --mode "${REPLAY_MODE_REPLAY}" --keep-dir "${REPLAY_KEEP_DIR}" --cache-subdir "${REPLAY_CACHE_SUBDIR}"
-    --seed-dir "${REPLAY_LANE_SEED_DIR}" --seed-once
-  )
-  if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
-    args+=(--context "${AGENT_CLUSTER_CONTEXT}")
-  fi
-  if ! python3 "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${args[@]}" < /dev/null; then
+  if ! _replay_seed_once "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}"; then
     echo "ERROR: no live replay proxy pod was running, or one did not take the cache (the lines above count them)." >&2
     return 1
   fi
   echo "Replay lane: the cache is in every live proxy pod; the collector seeds any pod that replaces one."
+  return 0
+}
+
+# ─── Replay in presubmits: the cache, fetched and seeded before any case ─────
+# A no-op unless EVAL_REPLAY_PRESUBMIT=true. Reads the case list from
+# PULL_BASE_SHA (resolve_replay_presubmit_cases); with a non-empty list and the
+# proxy installed in replay mode, extracts the base's hack/replay-proxy and runs
+# its fetch_cache.py, at the base's normalizer version and under the lane's
+# trust, window and disk rules, kept to builds that graded a listed case
+# (--cases), then its collect_shadow.py --seed-once. It sets REPLAY_KEEP_DIR,
+# REPLAY_LANE_SEED_DIR and REPLAY_SHADOW_COLLECTOR_SCRIPT (the base's copy), so
+# start_replay_shadow_collector starts the collector as the lane's: replay
+# mode, with the verdicts directory, seeding any pod that replaces one or did
+# not take the cache. Nothing is written to the cache bucket.
+#
+# Never fails the run, unlike the lane. A list it cannot read, a proxy not in
+# replay mode, or a fetch that brings no answer or cannot list the records (the
+# Prow runner needs read access to the cache bucket) is a warning naming the
+# reason, and the run goes on with an empty seed directory: every request goes
+# live. A seed a pod did not take only warns: a pod that took it serves the
+# listed cases, and the collector seeds the others at their turn. Call once
+# AGENT_CLUSTER_CONTEXT is set, before start_replay_shadow_collector.
+_replay_presubmit_live() {
+  echo "WARNING: replay in presubmits: $1; the run goes on with no cache seeded, so every request goes live." >&2
+}
+
+prepare_replay_presubmit_cache() {
+  [ "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" = "true" ] || return 0
+  if ! resolve_replay_shadow; then
+    _replay_presubmit_live "the setting above is refused"
+    return 0
+  fi
+  [ "${REPLAY_PRESUBMIT_ACTIVE}" = "true" ] || return 0
+  local repo namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}" deployed work base scripts
+  repo="$(git -C "${REPLAY_CHECKOUT_DIR}" rev-parse --show-toplevel 2>/dev/null)" || repo=""
+  if [ -z "${repo}" ] || ! resolve_replay_presubmit_cases "${repo}"; then
+    _replay_presubmit_live "could not read ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA"
+    return 0
+  fi
+  # An empty list: the deploy installed shadow mode, and the line above says so.
+  [ -n "${REPLAY_PRESUBMIT_CASES}" ] || return 0
+  deployed="$(_replay_shadow_deployed_mode "${namespace}")" || deployed="${REPLAY_SHADOW_MODE_UNREADABLE}"
+  if [ "${deployed}" != "${REPLAY_MODE_REPLAY}" ]; then
+    _replay_presubmit_live "${REPLAY_SHADOW_DEPLOYMENT} reads mode '${deployed}', not ${REPLAY_MODE_REPLAY}, so there is nothing to seed"
+    return 0
+  fi
+  if ! work="$(mktemp -d)"; then
+    _replay_presubmit_live "no directory to fetch the cache into"
+    return 0
+  fi
+  base="${work}/base"
+  scripts="${base}/${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}"
+  mkdir -p "${base}" "${work}/keep" "${work}/cache"
+  if ! git -C "${repo}" archive "${PULL_BASE_SHA}" "${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}" | tar -x -C "${base}" \
+    || [ ! -f "${scripts}/fetch_cache.py" ] || [ ! -f "${scripts}/collect_shadow.py" ]; then
+    _replay_presubmit_live "could not extract ${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR} at PULL_BASE_SHA=${PULL_BASE_SHA}"
+    return 0
+  fi
+  REPLAY_KEEP_DIR="${work}/keep"
+  REPLAY_LANE_SEED_DIR="${work}/cache"
+  REPLAY_SHADOW_COLLECTOR_SCRIPT="${scripts}/collect_shadow.py"
+  echo "Replay in presubmits: fetching from gs://${REPLAY_CACHE_BUCKET} the last ${REPLAY_LANE_CACHE_MAX_AGE_HOURS}h of trusted nightlies' answers, at PULL_BASE_SHA's normalizer version, from builds that graded ${REPLAY_PRESUBMIT_CASES}"
+  if ! python3 "${scripts}/fetch_cache.py" --bucket "${REPLAY_CACHE_BUCKET}" --dest "${work}/cache" \
+    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" \
+    --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}" \
+    --forge "${EVAL_FORGE:-}" --cases "${REPLAY_PRESUBMIT_CASES}" < /dev/null; then
+    _replay_presubmit_live "the fetch brought no answer, refused what it found, or could not list the records (the summary line above names the class; list_failed_permission_denied means this runner has no read access to gs://${REPLAY_CACHE_BUCKET})"
+    # Whatever a failed fetch left behind is not seeded later.
+    rm -rf "${REPLAY_LANE_SEED_DIR:?}"
+    mkdir -p "${REPLAY_LANE_SEED_DIR}"
+    return 0
+  fi
+  if ! _replay_seed_once "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}"; then
+    echo "WARNING: replay in presubmits: no live proxy pod was running, or one did not take the cache (the lines above count them); the run goes on: a pod that took it serves the listed cases, the collector seeds the others at their turn, and until then their requests go live." >&2
+    return 0
+  fi
+  echo "Replay in presubmits: the cache is in every live proxy pod; the collector, PULL_BASE_SHA's, seeds any pod that replaces one."
   return 0
 }
 
@@ -1313,6 +1996,80 @@ _agent_pod_watch_loop() {
   done
 }
 
+# Streams the log of each AgentProfile worker pod in `ns` into `dir`, one file
+# per pod, until TERM or until `parent` is gone (the A2A_DIAG_PROFILE_FOLLOW_
+# constants say what and why). `ctx` is the kube context, or empty. The
+# listing carries the watch's request timeout; the streams carry none. Every
+# stream is a pid in `followers`, and the trap and the loop's own end kill
+# exactly those, never a bare `wait` or a name match: a stream outlives its
+# pod's container only until the apiserver ends it, and a stuck one must not
+# hold the snapshot.
+_profile_log_follow_loop() {
+  local parent="$1" dir="$2" ns="$3" ctx="$4" timeout="$5"
+  local ctx_args=()
+  [ -z "${ctx}" ] || ctx_args=(--context "${ctx}")
+  # Never errexit here: a failed write (a full /tmp) must not end the loop
+  # before it kills its streams.
+  set +e
+  local followers=() live=() pause="" line pod rest profile phase base pid followed=0 tries
+  trap 'kill ${followers[@]+"${followers[@]}"} ${pause} 2>/dev/null; exit 0' TERM
+  : > "${dir}/followed.txt"
+  while kill -0 "${parent}" 2>/dev/null; do
+    while IFS= read -r line; do
+      [[ "${line}" == *$'\t'* ]] || continue
+      pod="${line%%$'\t'*}"
+      rest="${line#*$'\t'}"
+      profile="${rest%%$'\t'*}"
+      phase="${rest#*$'\t'}"
+      [ -n "${pod}" ] || continue
+      case "${phase}" in Running|Succeeded|Failed) ;; *) continue ;; esac
+      base="profile-watch-${profile//[^A-Za-z0-9._-]/_}-${pod//[^A-Za-z0-9._-]/_}"
+      if [ -e "${dir}/${base}.log" ]; then
+        # Followed already. A stream that ended at once (a blip, or a container
+        # not yet serving logs) left only an error line: retry it a bounded
+        # number of times. One that ran, or is running, is left alone. A short
+        # Job's whole log can be that small too, and its pod still listed while
+        # it terminates, so a retry appends: a retry that finds the pod gone
+        # must not replace the log it has.
+        pid=$(cat "${dir}/${base}.pid" 2>/dev/null)
+        tries=$(cat "${dir}/${base}.tries" 2>/dev/null || echo 1)
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then continue; fi
+        (( $(wc -c < "${dir}/${base}.log" 2>/dev/null || echo 0) < A2A_DIAG_PROFILE_FOLLOW_RETRY_BELOW_BYTES )) || continue
+        (( tries < A2A_DIAG_PROFILE_FOLLOW_TRIES )) || continue
+      elif (( followed >= A2A_DIAG_PROFILE_FOLLOW_MAX_FOLLOWED )); then
+        grep -q '^truncated' "${dir}/followed.txt" 2>/dev/null \
+          || echo "truncated: followed the first ${A2A_DIAG_PROFILE_FOLLOW_MAX_FOLLOWED} pods" >> "${dir}/followed.txt"
+        continue
+      fi
+      live=()
+      for pid in ${followers[@]+"${followers[@]}"}; do
+        kill -0 "${pid}" 2>/dev/null && live+=("${pid}")
+      done
+      (( ${#live[@]} < A2A_DIAG_PROFILE_FOLLOW_MAX_LIVE )) || break
+      # Counted only once a stream starts: a retry the live cap held back
+      # keeps its tries.
+      if [ ! -e "${dir}/${base}.tries" ]; then
+        followed=$((followed + 1))
+        printf '%s\t%s\n' "${pod}" "${profile}" >> "${dir}/followed.txt"
+        echo 1 > "${dir}/${base}.tries"
+      else
+        echo $((tries + 1)) > "${dir}/${base}.tries"
+        echo "--- retry $((tries + 1)) of ${A2A_DIAG_PROFILE_FOLLOW_TRIES}: the stream above ended early ---" >> "${dir}/${base}.log"
+      fi
+      kubectl ${ctx_args[@]+"${ctx_args[@]}"} logs -f "pod/${pod}" -n "${ns}" --all-containers --prefix \
+        --ignore-errors --limit-bytes="${A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES}" >> "${dir}/${base}.log" 2>&1 &
+      followers+=("$!")
+      echo "$!" > "${dir}/${base}.pid"
+    done < <(kubectl --request-timeout="${timeout}" ${ctx_args[@]+"${ctx_args[@]}"} get pods -n "${ns}" \
+      -l "${A2A_DIAG_PROFILE_LABEL}" -o jsonpath="${A2A_DIAG_PROFILE_FOLLOW_JSONPATH}" 2>/dev/null || true)
+    sleep "${A2A_DIAG_PROFILE_FOLLOW_POLL_SECONDS}" &
+    pause=$!
+    wait "${pause}" || true
+    pause=""
+  done
+  kill ${followers[@]+"${followers[@]}"} 2>/dev/null || true
+}
+
 # Starts the pod and event watches the AGENT_DIAG_ header describes, pinned to
 # AGENT_CLUSTER_CONTEXT. Call once the context is known; a second call is a
 # no-op. `disown` for the reason the Boskos heartbeat gives in ci-eval-pr.sh:
@@ -1340,6 +2097,12 @@ start_agent_pod_watch() {
     >/dev/null 2>&1 &
   AGENT_DIAG_WATCH_PIDS="${AGENT_DIAG_WATCH_PIDS} $!"
   disown "$!" 2>/dev/null || true
+  mkdir -p "${AGENT_DIAG_WATCH_DIR}/profile-logs" 2>/dev/null || true
+  _profile_log_follow_loop "$$" "${AGENT_DIAG_WATCH_DIR}/profile-logs" "${ns}${A2A_DIAG_PROFILES_NAMESPACE_SUFFIX}" \
+    "${AGENT_CLUSTER_CONTEXT:-}" "${AGENT_DIAG_REQUEST_TIMEOUT}" \
+    >/dev/null 2>&1 &
+  AGENT_DIAG_WATCH_PIDS="${AGENT_DIAG_WATCH_PIDS} $!"
+  disown "$!" 2>/dev/null || true
   return 0
 }
 
@@ -1357,6 +2120,18 @@ _stop_agent_pod_watch() {
     > "${artifact_dir}/agent-pods-watch.txt" 2>/dev/null || true
   tail -c "${AGENT_DIAG_LOG_MAX_BYTES}" "${AGENT_DIAG_WATCH_DIR}/events" \
     > "${artifact_dir}/agent-events-watch.txt" 2>/dev/null || true
+  local follow="${AGENT_DIAG_WATCH_DIR}/profile-logs" log
+  if [ -d "${follow}" ]; then
+    cp "${follow}/followed.txt" "${artifact_dir}/profile-watch-pods.txt" 2>/dev/null || true
+    for log in "${follow}"/profile-watch-*.log; do
+      [ -e "${log}" ] || continue
+      tail -c "${A2A_DIAG_PROFILE_FOLLOW_KEEP_BYTES}" "${log}" \
+        > "${artifact_dir}/${log##*/}" 2>/dev/null || true
+      (( $(wc -c < "${log}" 2>/dev/null || echo 0) < A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES )) \
+        || echo "cut: ${log##*/} is at least the per-container stream cap; its end may be missing" \
+          >> "${artifact_dir}/profile-watch-pods.txt" 2>/dev/null || true
+    done
+  fi
 }
 
 # ─── Agent Pod Diagnostics (runs on PASS as well as on failure) ───────────────
@@ -1486,6 +2261,48 @@ collect_a2a_component_logs() {
     "${kctl[@]}" get pods -n "${ns}" -l "${A2A_DIAG_COMPONENT_LABEL}=${A2A_DIAG_NATS_COMPONENT}" \
       -o jsonpath="${A2A_DIAG_NATS_IMAGES_JSONPATH}" > "${artifact_dir}/${prefix}a2a-nats-images.txt" 2>&1 || true
   fi
+  collect_a2a_profile_logs "${artifact_dir}" "${prefix}" "${ns}${A2A_DIAG_PROFILES_NAMESPACE_SUFFIX}" "${kctl[@]}"
+  return 0
+}
+
+# collect_a2a_profile_logs keeps the log of every AgentProfile worker pod still
+# in the profiles namespace (the A2A_DIAG_PROFILE_ constants above say which
+# and why), previous instance included for a restarted container. Same
+# contract as collect_a2a_component_logs: every command ends in `|| true`, and
+# a namespace with no worker pods, or none at all, gains only the listing.
+collect_a2a_profile_logs() {
+  local artifact_dir="$1" prefix="$2" ns="$3"
+  shift 3
+  local kctl=("$@")
+  local listing="${artifact_dir}/${prefix}a2a-profile-pods.txt"
+  "${kctl[@]}" get pods -n "${ns}" -l "${A2A_DIAG_PROFILE_LABEL}" \
+    -o jsonpath="${A2A_DIAG_PROFILE_PODS_JSONPATH}" > "${listing}" 2>&1 || true
+
+  local line rest pod profile restarts base read_pods=0
+  while IFS= read -r line; do
+    [[ "${line}" == *$'\t'* ]] || continue
+    pod="${line%%$'\t'*}"
+    rest="${line#*$'\t'}"
+    profile="${rest%%$'\t'*}"
+    restarts="${rest#*$'\t'}"
+    [ -n "${pod}" ] || continue
+    if (( read_pods >= A2A_DIAG_MAX_PROFILE_PODS )); then
+      echo "truncated: read the first ${A2A_DIAG_MAX_PROFILE_PODS} pods" >> "${listing}" || true
+      break
+    fi
+    read_pods=$((read_pods + 1))
+    base="a2a-profile-${profile//[^A-Za-z0-9._-]/_}-${pod//[^A-Za-z0-9._-]/_}"
+    "${kctl[@]}" logs "pod/${pod}" -n "${ns}" --all-containers --prefix --ignore-errors \
+      --tail="${A2A_DIAG_LOG_TAIL_LINES}" 2>&1 \
+      | last_bytes "${A2A_DIAG_LOG_MAX_BYTES}" "${artifact_dir}/${prefix}${base}.log" || true
+    case "${restarts}" in
+      *[1-9]*)
+        "${kctl[@]}" logs "pod/${pod}" -n "${ns}" --all-containers --prefix --ignore-errors \
+          --previous --tail="${A2A_DIAG_LOG_TAIL_LINES}" 2>&1 \
+          | last_bytes "${A2A_DIAG_LOG_MAX_BYTES}" "${artifact_dir}/${prefix}${base}-previous.log" || true
+        ;;
+    esac
+  done < <(cat "${listing}" 2>/dev/null || true)
   return 0
 }
 
@@ -1576,3 +2393,21 @@ dump_prow_artifacts_on_failure() {
     collect_bench_results
   fi
 }
+
+# ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
+# The scheduled-audit canaries (hack/eval/fleet-audit-lane-cases.txt) need an
+# install with the fleet-audit profile and the cluster profile's `unattended`
+# tier, and no lane renders that by default. They ride the nightly's main-c
+# shard, which hack/ci-eval-pr.sh and hack/ci-deploy.sh both read from here:
+# EVAL_FLEET_AUDIT_LANE turns on for EVAL_TIER=nightly with
+# EVAL_NIGHTLY_PART=main-c and is off everywhere else. A value the
+# environment already sets wins (a held twin forces it).
+readonly FLEET_AUDIT_LANE_PART="main-c"
+if [ -z "${EVAL_FLEET_AUDIT_LANE:-}" ]; then
+  if [ "${EVAL_TIER:-}" = "nightly" ] && [ "${EVAL_NIGHTLY_PART:-}" = "${FLEET_AUDIT_LANE_PART}" ]; then
+    EVAL_FLEET_AUDIT_LANE="true"
+  else
+    EVAL_FLEET_AUDIT_LANE="false"
+  fi
+fi
+export EVAL_FLEET_AUDIT_LANE

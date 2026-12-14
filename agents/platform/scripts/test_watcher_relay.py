@@ -306,11 +306,44 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(cluster["masterAuth"], {"clusterCaCertificate": "Q0EtUEVN"})
         self.assertEqual(set(cluster), {"name", "endpoint", "controlPlaneEndpointsConfig", "masterAuth"})
         self.assertNotIn(b"S0VZ", body)
+        [(_, upstream_path, _, _)] = self.google_requests
+        self.assertEqual(
+            upstream_path,
+            "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+            f"?alt=json&prettyPrint=false&fields={watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS}",
+        )
 
     def test_a_query_key_beyond_alt_and_prettyprint_is_refused(self):
         path = "/v1/watcher/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a?key=x"
         status, _ = self._request("GET", path)
         self.assertEqual(status, 400)
+        self.assertEqual(self.google_requests, [])
+
+    def test_a_query_with_a_raw_semicolon_is_refused_and_an_encoded_one_is_forwarded(self):
+        # `&` is the only separator of a query on this relay: no raw `;`.
+        path = "/v1/watcher/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+        for query in ("alt=json;x=y", "prettyPrint=false;x=y", "alt=json&prettyPrint=false;alt=media", "alt=json;"):
+            with self.subTest(query=query):
+                status, body = self._request("GET", f"{path}?{query}")
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        self.assertEqual(self.google_requests, [])
+        status, body = self._request("GET", f"{path}?alt=json%3Bx=y")
+        self.assertEqual(status, 200, body)
+        [(_, upstream_path, _, _)] = self.google_requests
+        self.assertEqual(
+            upstream_path,
+            "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+            f"?alt=json%3Bx=y&fields={watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS}",
+        )
+
+    def test_a_query_with_a_broken_percent_escape_is_refused(self):
+        path = "/v1/watcher/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+        for query in ("alt=json%zz", "alt=json%", "alt=json%2"):
+            with self.subTest(query=query):
+                status, body = self._request("GET", f"{path}?{query}")
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
         self.assertEqual(self.google_requests, [])
 
     # -- Kubernetes ----------------------------------------------------------
@@ -326,7 +359,14 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         # The describe is remembered: a second read costs no GKE call.
         self._request("GET", "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/namespaces/default/configmaps/app")
         self.assertEqual(len(self.k8s_requests), 2)
-        self.assertEqual(sum("/clusters/" in p for _, p, _, _ in self.google_requests), 1)
+        describe_paths = [p for _, p, _, _ in self.google_requests if "/clusters/" in p]
+        self.assertEqual(
+            describe_paths,
+            [
+                "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+                f"?fields={watcher_policy.WATCHER_ENDPOINT_UPSTREAM_FIELDS}"
+            ],
+        )
 
     def test_an_excluded_cluster_is_refused_before_its_endpoint_or_api_is_reached(self):
         import os
@@ -433,7 +473,14 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
             self.assertEqual("close", (response.getheader("Connection") or "").lower(), response.getheaders())
             self.assertEqual(b"", sock.recv(1), "the connection stayed open")
         [(method, upstream_path, _, _)] = self.google_requests
-        self.assertEqual((method, upstream_path), ("GET", "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a?alt=json&prettyPrint=false"))
+        self.assertEqual(
+            (method, upstream_path),
+            (
+                "GET",
+                "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+                f"?alt=json&prettyPrint=false&fields={watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS}",
+            ),
+        )
 
     def test_secrets_writes_and_other_lists_never_reach_the_api_server(self):
         for method, path in (
@@ -583,6 +630,35 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         # `{` is a byte http.client sends but the relay's query shape refuses.
         status, _ = self._request("GET", "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?labelSelector={")
         self.assertEqual(status, 400)
+        self.assertEqual(self.k8s_requests, [])
+
+    def test_a_k8s_query_with_a_raw_semicolon_is_400_and_an_encoded_one_is_forwarded(self):
+        # `&` is the only separator of a query on this route: no raw `;`.
+        events = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events"
+        named = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/namespaces/default/configmaps/app"
+        for path in (
+            f"{events}?limit=500;x=y",
+            f"{events}?limit=500&timeoutSeconds=5;x=y",
+            f"{events}?fieldSelector=reason%3Da;x=y",
+            f"{named}?resourceVersion=0;x=y",
+        ):
+            with self.subTest(path=path):
+                status, body = self._request("GET", path)
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        self.assertEqual(self.k8s_requests, [])
+        status, body = self._request("GET", f"{events}?fieldSelector=reason%3Da%3Bb&limit=500")
+        self.assertEqual(status, 200, body)
+        [(upstream_path, _)] = self.k8s_requests
+        self.assertEqual(upstream_path, "/api/v1/events?fieldSelector=reason%3Da%3Bb&limit=500")
+
+    def test_a_k8s_query_with_a_broken_percent_escape_is_400(self):
+        events = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events"
+        for query in ("limit=500%zz", "limit=500%", "limit=500&timeoutSeconds=5%2"):
+            with self.subTest(query=query):
+                status, body = self._request("GET", f"{events}?{query}")
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
         self.assertEqual(self.k8s_requests, [])
 
     def test_a_failed_connect_forgets_the_cached_address(self):
